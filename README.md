@@ -2,11 +2,22 @@
 
 Builder in Chicago, IL working on Loxihart and [Abstrekkt](https://abstrekkt.com). AI tools, checked against real work.
 
+## Choose your interface
+
+Use the GUI guides for web, desktop, mobile and editor panels. Use the CLI guides for local, embedded or remote terminals. Check the execution environment before assuming access to tools.
+
+| Project | Graphical interface | Command line |
+| --- | --- | --- |
+| Toolchest | [GUI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/CLI.md) |
+| Augmentor Packs | [GUI](https://github.com/Krosebrook/augmentor-packs/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/augmentor-packs/blob/main/access/CLI.md) |
+| Reality Lens | [GUI](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/CLI.md) |
+| Ratchet | [GUI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/CLI.md) |
+
 ## Open-source distributions
 
-| Repository | Role | Stack and install |
+| Repository | Role | Stack and CLI examples |
 | --- | --- | --- |
-| [Krosebrook/loxihart-skills](https://github.com/Krosebrook/loxihart-skills) | Loxihart Toolchest (Skill Foundry) | 98 Claude Code skills across five domain plugins (`/plugin marketplace add Krosebrook/loxihart-skills`) |
+| [Krosebrook/loxihart-skills](https://github.com/Krosebrook/loxihart-skills) | Loxihart Toolchest (Skill Foundry) | 99 first-party Claude Code skills across five domain plugins (`/plugin marketplace add Krosebrook/loxihart-skills`) |
 | [Krosebrook/augmentor-packs](https://github.com/Krosebrook/augmentor-packs) | Loxihart Ballast (Cadence Packs) | 15 human-first coaching packs plus 5 stdio MCP add-ons (`/plugin marketplace add Krosebrook/augmentor-packs`) |
 | [Krosebrook/loxihart-ratchet](https://github.com/Krosebrook/loxihart-ratchet) | Loxihart Ratchet (Pawl Ledger) | Checkpoint-driven AI coding skills backed by a local git evidence ledger |
 | [Civic Compass Plugin](https://github.com/Krosebrook/navigating-ai-reality-plugin) | Civic Compass (Reality Lens v3.0) | 11-tool stateless MCP 2025.11 server and citizen safety plugin (`python3 reality_lens_http_app.py`) |
