@@ -2,33 +2,35 @@
 
 Builder in Chicago, IL working on Loxihart and [Abstrekkt](https://abstrekkt.com). AI tools, checked against real work.
 
-## Choose your interface
+## Not a developer? Start here
 
-New to Claude or redeeming a Claude Duet pass? Start with the [Claude Duet 7-Day Starter Runbook](https://krosebrook.github.io/duet.html) (plain English, no terminal required).
+New to Claude or redeeming a Claude Duet guest pass? Start with the [Claude Duet 7-Day Starter Runbook](https://krosebrook.github.io/duet.html). It includes a Day-1 onboarding interview prompt, a smart 7-day Pro usage plan, and 11 ready-to-upload 1-click starter skill `.zip` downloads (no terminal required).
+
+## Choose your interface
 
 Use the GUI guides for web, desktop, mobile, Claude Duet, and editor panels. Use the CLI guides for local, embedded or remote terminals. Check the execution environment before assuming access to tools.
 
-| Project | Graphical interface (Web / Duet) | Command line |
-| --- | --- | --- |
-| Toolchest | [GUI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/CLI.md) |
-| Augmentor Packs | [GUI](https://github.com/Krosebrook/augmentor-packs/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/augmentor-packs/blob/main/access/CLI.md) |
-| Reality Lens | [GUI](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/CLI.md) |
-| Ratchet | [GUI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/CLI.md) |
+| Project | Audience | Graphical interface (Web / Duet) | Command line |
+| --- | --- | --- | --- |
+| Augmentor Packs | Everyone + Developers | [GUI (1-click ZIPs)](https://github.com/Krosebrook/augmentor-packs/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/augmentor-packs/blob/main/access/CLI.md) |
+| Reality Lens | Everyone + Developers | [GUI (1-click ZIP)](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/navigating-ai-reality-plugin/blob/main/access/CLI.md) |
+| Toolchest | Business & Builders | [GUI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-skills/blob/main/access/CLI.md) |
+| Ratchet | Developers only | [GUI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/GUI.md) | [CLI](https://github.com/Krosebrook/loxihart-ratchet/blob/main/access/CLI.md) |
 
 ## Open-source distributions
 
 | Repository | Role | Stack and entry points |
 | --- | --- | --- |
+| [Krosebrook/augmentor-packs](https://github.com/Krosebrook/augmentor-packs) | Loxihart Ballast (Cadence Packs) | 15 human-first coaching packs (99 everyday skills with 1-click web ZIPs on [duet.html](https://krosebrook.github.io/duet.html)) plus 5 developer-only Node stdio MCP add-ons |
+| [Civic Compass Plugin](https://github.com/Krosebrook/navigating-ai-reality-plugin) | Civic Compass (Reality Lens v3.0) | Citizen safety suite with 1-click web/Duet ZIP download and 11-tool stateless MCP 2025.11 server (`python3 reality_lens_http_app.py`) |
 | [Krosebrook/loxihart-skills](https://github.com/Krosebrook/loxihart-skills) | Loxihart Toolchest (Skill Foundry) | 99 first-party Claude Code skills across five domain plugins plus 99 GUI-safe `portable/` mirrors (`/plugin marketplace add Krosebrook/loxihart-skills`) |
-| [Krosebrook/augmentor-packs](https://github.com/Krosebrook/augmentor-packs) | Loxihart Ballast (Cadence Packs) | 15 human-first coaching packs (99 non-developer skills buildable as standalone Claude.ai / Duet ZIPs via `scripts/build_web_zips.py`) plus 5 local stdio MCP add-ons |
-| [Krosebrook/loxihart-ratchet](https://github.com/Krosebrook/loxihart-ratchet) | Loxihart Ratchet (Pawl Ledger) | Checkpoint-driven AI coding skills backed by a local git evidence ledger |
-| [Civic Compass Plugin](https://github.com/Krosebrook/navigating-ai-reality-plugin) | Civic Compass (Reality Lens v3.0) | Citizen safety suite with standalone Claude.ai / Duet web ZIP builder (`scripts/build_web_zip.py`) and 11-tool stateless MCP 2025.11 server (`python3 reality_lens_http_app.py`) |
+| [Krosebrook/loxihart-ratchet](https://github.com/Krosebrook/loxihart-ratchet) | Loxihart Ratchet (Pawl Ledger · Developers only) | Checkpoint-driven AI coding skills backed by a local git evidence ledger |
 
 ## Account infrastructure
 
 | Surface | Repository or URL | Purpose |
 | --- | --- | --- |
-| Developer site & Duet guide | [krosebrook.github.io](https://krosebrook.github.io) ([Duet Runbook](https://krosebrook.github.io/duet.html), [source](https://github.com/Krosebrook/krosebrook.github.io)) | Static project index, Claude Duet starter runbook, `llms.txt`, and GitHub Pages bundle |
+| Developer site & Duet guide | [krosebrook.github.io](https://krosebrook.github.io) ([Duet Runbook](https://krosebrook.github.io/duet.html), [source](https://github.com/Krosebrook/krosebrook.github.io)) | Static project index, Claude Duet starter runbook, 1-click skill downloads, `llms.txt`, and GitHub Pages bundle |
 | Account defaults | [Krosebrook/.github](https://github.com/Krosebrook/.github) | Default `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md`, YAML Issue Forms, and PR checklist |
 | Org defaults | [ChaosClubCo/.github](https://github.com/ChaosClubCo/.github) | Organization profile and default governance templates for [ChaosClubCo](https://github.com/ChaosClubCo) |
 | Codespaces dotfiles | [Krosebrook/dotfiles](https://github.com/Krosebrook/dotfiles) | Idempotent shell bootstrap and Git config include for GitHub Codespaces |
