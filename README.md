@@ -26,7 +26,7 @@ Use the GUI guides for web, desktop, mobile and editor panels. Use the CLI guide
 
 | Surface | Repository or URL | Purpose |
 | --- | --- | --- |
-| Developer site | [krosebrook.github.io](https://krosebrook.github.io) ([source](https://github.com/Krosebrook/krosebrook.github.io)) | Static project index, install commands, `llms.txt`, and GitHub Pages bundle |
+| Developer site & Duet guide | [krosebrook.github.io](https://krosebrook.github.io) ([Duet Runbook](https://krosebrook.github.io/duet.html), [source](https://github.com/Krosebrook/krosebrook.github.io)) | Static project index, Claude Duet starter runbook, 1-click skill downloads, `llms.txt`, and GitHub Pages bundle |
 | Account defaults | [Krosebrook/.github](https://github.com/Krosebrook/.github) | Default `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md`, YAML Issue Forms, and PR checklist |
 | Org defaults | [ChaosClubCo/.github](https://github.com/ChaosClubCo/.github) | Organization profile and default governance templates for [ChaosClubCo](https://github.com/ChaosClubCo) |
 | Codespaces dotfiles | [Krosebrook/dotfiles](https://github.com/Krosebrook/dotfiles) | Idempotent shell bootstrap and Git config include for GitHub Codespaces |
