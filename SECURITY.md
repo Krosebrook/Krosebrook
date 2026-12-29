@@ -2,12 +2,12 @@
 
 ## Reporting a Vulnerability
 
-Please do not open a public GitHub issue for security vulnerabilities in Krosebrook profile and snippet pack.
+Please do not open a public GitHub issue for security vulnerabilities in `Krosebrook/Krosebrook`.
 
 Report vulnerabilities privately using one of these channels:
 
 1. **GitHub Private Vulnerability Reporting** (preferred): [Report a vulnerability](https://github.com/Krosebrook/Krosebrook/security/advisories/new) via this repository's Security tab.
-2. **Email**: Send details to help@loxihart.com (Loxihart) or help@abstrekkt.com (Abstrekkt) with the repository name, affected files or commits, reproduction steps, and impact.
+2. **Email**: Send details to `help@loxihart.com` with the repository name, affected files or commits, reproduction steps, and impact.
 
 ## Supported Versions
 
