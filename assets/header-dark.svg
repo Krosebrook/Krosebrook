@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 184" width="1200" height="184" role="img" aria-labelledby="title-dark desc-dark">
+  <title id="title-dark">Kyle (@Krosebrook)</title>
+  <desc id="desc-dark">Operational AI systems, deterministic verification, and plain-English tooling.</desc>
+  <defs>
+    <pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#161B22" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="183" rx="8" fill="#0B0D0E" stroke="#21262D" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="182" rx="7.5" fill="url(#grid-dark)" opacity="0.55"/>
+  <!-- Left structural accent bar -->
+  <rect x="36" y="42" width="4" height="100" rx="2" fill="#026BD2"/>
+  <rect x="36" y="42" width="4" height="22" rx="2" fill="#FFBC00"/>
+  <!-- Primary identity lockup -->
+  <text x="60" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.02em" fill="#F4F0EA">Kyle</text>
+  <text x="148" y="84" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="18" font-weight="500" fill="#8B949E">@Krosebrook</text>
+  <text x="60" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="400" fill="#C9D1D9">Operational AI systems, deterministic verification, and plain-English tooling</text>
+  <text x="60" y="144" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" fill="#8B949E">Chicago, IL  /  MIT Open Source  /  SHA-Pinned CI</text>
+  <!-- Right calibrated ruler ticks and links -->
+  <g stroke="#30363D" stroke-width="1">
+    <line x1="870" y1="44" x2="1160" y2="44"/>
+    <line x1="870" y1="40" x2="870" y2="48"/>
+    <line x1="942" y1="42" x2="942" y2="46"/>
+    <line x1="1015" y1="40" x2="1015" y2="48"/>
+    <line x1="1087" y1="42" x2="1087" y2="46"/>
+    <line x1="1160" y1="40" x2="1160" y2="48"/>
+  </g>
+  <rect x="1152" y="42" width="8" height="4" rx="1" fill="#026BD2"/>
+  <text x="1160" y="80" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#F4F0EA">loxihart.com</text>
+  <text x="1160" y="106" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#C9D1D9">abstrekkt.com</text>
+  <text x="1160" y="132" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="13" fill="#8B949E">krosebrook.github.io</text>
+</svg>
