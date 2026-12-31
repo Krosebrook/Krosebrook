@@ -88,7 +88,8 @@ for pack in manifest.get("publishable_gist_packs", []):
 if missing:
     print("Missing MANIFEST files:", missing, file=sys.stderr)
     sys.exit(1)
-print(f"MANIFEST.json verified ({len(manifest.get(\"publishable_gist_packs\", []))} packs, 0 missing files)")
+pack_count = len(manifest.get("publishable_gist_packs", []))
+print(f"MANIFEST.json verified ({pack_count} packs, 0 missing files)")
 '
 node gists/mcp-streamable-http-probe/mcp_probe.mjs --self-test
 python3 gists/gha-sha-pin-audit/pin_audit.py --self-test
