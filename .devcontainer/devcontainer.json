@@ -7,7 +7,7 @@
     },
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
-  "postCreateCommand": "node gists/mcp-streamable-http-probe/mcp_probe.mjs --self-test && python3 gists/gha-sha-pin-audit/pin_audit.py --self-test && node gists/dns-ssrf-guard/ssrf_guard.mjs --self-test",
+  "postCreateCommand": "bash scripts/sync-gists.sh --dry-run",
   "customizations": {
     "vscode": {
       "extensions": [

@@ -1,5 +1,6 @@
 {
   "owner": "Krosebrook",
+  "schema_version": 2,
   "existing_public_gists": [
     {
       "id": "a619586ccf335b5283df3059aae6d724",
@@ -11,25 +12,29 @@
       "id": "5d2c0ceb9aa8f1df149217e14030414c",
       "url": "https://gist.github.com/Krosebrook/5d2c0ceb9aa8f1df149217e14030414c",
       "files": ["LiveStatCard.jsx"],
-      "status": "needs_screen_reader_pass"
+      "local_source": "gists/wcag-react-primitives/LiveStatCard.jsx",
+      "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "258b94c144024361edc319af297376e0",
       "url": "https://gist.github.com/Krosebrook/258b94c144024361edc319af297376e0",
       "files": ["LabeledInput.jsx"],
-      "status": "needs_screen_reader_pass"
+      "local_source": "gists/wcag-react-primitives/LabeledInput.jsx",
+      "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "f891b2bbee3dd16da8118c9618a73de9",
       "url": "https://gist.github.com/Krosebrook/f891b2bbee3dd16da8118c9618a73de9",
       "files": ["AccessibleCombobox.jsx"],
-      "status": "needs_screen_reader_pass"
+      "local_source": "gists/wcag-react-primitives/AccessibleCombobox.jsx",
+      "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "2b90f93b8b0b7b5ef386df3dff7249b1",
       "url": "https://gist.github.com/Krosebrook/2b90f93b8b0b7b5ef386df3dff7249b1",
       "files": ["AccessibleToggle.jsx"],
-      "status": "needs_screen_reader_pass"
+      "local_source": "gists/wcag-react-primitives/AccessibleToggle.jsx",
+      "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "aca4a30a5f50783dbf37348aca552d95",
@@ -40,26 +45,104 @@
     {
       "id": "fc1e5ebee4d9cc37077887bb8bd75406",
       "url": "https://gist.github.com/Krosebrook/fc1e5ebee4d9cc37077887bb8bd75406",
-      "files": ["memory.md"],
-      "status": "superseded_by_agent_session_handoff",
+      "files": ["memory.md", "AGENT_SESSION_HANDOFF.md"],
+      "local_source": "gists/agent-context-template/AGENT_SESSION_HANDOFF.md",
+      "status": "upgraded_with_agent_session_handoff",
       "replacement_file": "gists/agent-context-template/AGENT_SESSION_HANDOFF.md"
     }
   ],
   "publishable_gist_packs": [
     {
       "slug": "mcp-streamable-http-probe",
-      "description": "mcp-streamable-http-probe: Zero-dependency Node 22 JSON-RPC initialize + tools/list probe for Streamable HTTP MCP servers (2025-11-25) with self-test.",
-      "files": ["gists/mcp-streamable-http-probe/mcp_probe.mjs"]
+      "primary_file": "mcp_probe.mjs",
+      "runtime": "node22",
+      "self_test": "node gists/mcp-streamable-http-probe/mcp_probe.mjs --self-test",
+      "description": "mcp-streamable-http-probe: Zero-dependency Node 22 JSON-RPC + SSE probe for Streamable HTTP MCP servers (2025-11-25) with 401 gate and self-test.",
+      "files": [
+        "gists/mcp-streamable-http-probe/mcp_probe.mjs",
+        "gists/mcp-streamable-http-probe/README.md"
+      ]
     },
     {
       "slug": "gha-sha-pin-audit",
-      "description": "gha-sha-pin-audit: Zero-dependency Python 3 scanner verifying 40-char commit SHA pinning and explicit permissions blocks in GitHub Actions workflows.",
-      "files": ["gists/gha-sha-pin-audit/pin_audit.py"]
+      "primary_file": "pin_audit.py",
+      "runtime": "python3.12",
+      "self_test": "python3 gists/gha-sha-pin-audit/pin_audit.py --self-test",
+      "description": "gha-sha-pin-audit: Zero-dependency Python 3 scanner verifying 40-char commit SHA pinning and least-privilege permissions blocks in GitHub Actions.",
+      "files": [
+        "gists/gha-sha-pin-audit/pin_audit.py",
+        "gists/gha-sha-pin-audit/README.md"
+      ]
     },
     {
       "slug": "dns-ssrf-guard",
-      "description": "dns-ssrf-guard: Pre-flight DNS and IPv4/IPv6 CWE-918 SSRF classifier blocking RFC1918, loopback, link-local, and cloud metadata targets in Node 22+.",
-      "files": ["gists/dns-ssrf-guard/ssrf_guard.mjs"]
+      "primary_file": "ssrf_guard.mjs",
+      "runtime": "node22",
+      "self_test": "node gists/dns-ssrf-guard/ssrf_guard.mjs --self-test",
+      "description": "dns-ssrf-guard: Pre-flight DNS and 128-bit IPv4/IPv6 CWE-918 SSRF classifier blocking RFC1918, loopback, link-local, NAT64/6to4, and IMDS targets.",
+      "files": [
+        "gists/dns-ssrf-guard/ssrf_guard.mjs",
+        "gists/dns-ssrf-guard/README.md"
+      ]
+    },
+    {
+      "slug": "supabase-rls-policy-audit",
+      "primary_file": "rls_audit.py",
+      "runtime": "python3.12",
+      "self_test": "python3 gists/supabase-rls-policy-audit/rls_audit.py --self-test",
+      "description": "supabase-rls-policy-audit: Zero-dependency Python 3 SQL scanner verifying ENABLE ROW LEVEL SECURITY, UPDATE WITH CHECK clauses, and non-trivial predicates.",
+      "files": [
+        "gists/supabase-rls-policy-audit/rls_audit.py",
+        "gists/supabase-rls-policy-audit/README.md"
+      ]
+    },
+    {
+      "slug": "hitl-action-risk-gate",
+      "primary_file": "hitl_risk_gate.mjs",
+      "runtime": "node22",
+      "self_test": "node gists/hitl-action-risk-gate/hitl_risk_gate.mjs --self-test",
+      "description": "hitl-action-risk-gate: Deterministic pre-execution AI tool risk classifier with 5-field approval cards and tamper-evident SHA-256 payload digests.",
+      "files": [
+        "gists/hitl-action-risk-gate/hitl_risk_gate.mjs",
+        "gists/hitl-action-risk-gate/README.md"
+      ]
+    },
+    {
+      "slug": "provenance-claim-linter",
+      "primary_file": "provenance_lint.py",
+      "runtime": "python3.12",
+      "self_test": "python3 gists/provenance-claim-linter/provenance_lint.py --self-test",
+      "description": "provenance-claim-linter: Zero-dependency Python 3 Markdown linter requiring [SOURCED] or [GENERATED] tags on quantitative audit claims.",
+      "files": [
+        "gists/provenance-claim-linter/provenance_lint.py",
+        "gists/provenance-claim-linter/README.md"
+      ]
+    },
+    {
+      "slug": "wcag-react-primitives",
+      "primary_file": "verify_primitives.mjs",
+      "runtime": "node22",
+      "self_test": "node gists/wcag-react-primitives/verify_primitives.mjs --self-test",
+      "description": "wcag-react-primitives: Screen-reader and keyboard-verified React 19 WCAG 2.2 AA primitives (LiveStatCard, LabeledInput, AccessibleCombobox, AccessibleToggle).",
+      "files": [
+        "gists/wcag-react-primitives/LiveStatCard.jsx",
+        "gists/wcag-react-primitives/LabeledInput.jsx",
+        "gists/wcag-react-primitives/AccessibleCombobox.jsx",
+        "gists/wcag-react-primitives/AccessibleToggle.jsx",
+        "gists/wcag-react-primitives/verify_primitives.mjs",
+        "gists/wcag-react-primitives/README.md"
+      ]
+    },
+    {
+      "slug": "agent-context-template",
+      "primary_file": "AGENT_SESSION_HANDOFF.md",
+      "runtime": "markdown",
+      "self_test": null,
+      "description": "agent-context-template: Stateful multi-session AI coding handoff template with verified HEAD SHA, test receipts, provenance ledger, and rollback block.",
+      "files": [
+        "gists/agent-context-template/AGENT_SESSION_HANDOFF.md",
+        "gists/agent-context-template/README.md"
+      ]
     }
   ]
 }
