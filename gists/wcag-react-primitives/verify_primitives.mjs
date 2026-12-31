@@ -58,6 +58,12 @@ const CONTRACTS = [
   },
 ];
 
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1');
+}
+
 export function verifyPrimitives(baseDir = __dirname) {
   const checked = [];
   for (const spec of CONTRACTS) {
@@ -65,16 +71,17 @@ export function verifyPrimitives(baseDir = __dirname) {
     assert.equal(fs.existsSync(fullPath), true, `Missing primitive file: ${fullPath}`);
     const source = fs.readFileSync(fullPath, 'utf8');
     assert.ok(source.length > 400, `${spec.file} appears truncated`);
+    const code = stripComments(source);
 
     for (const token of spec.mustInclude) {
       assert.ok(
-        source.includes(token),
+        code.includes(token),
         `${spec.file} (${spec.gistId}) missing required WCAG/ARIA contract token: ${token}`
       );
     }
     for (const forbidden of spec.mustNotInclude) {
       assert.equal(
-        source.includes(forbidden),
+        code.includes(forbidden),
         false,
         `${spec.file} (${spec.gistId}) contains forbidden accessibility anti-pattern: ${forbidden}`
       );
