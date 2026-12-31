@@ -26,25 +26,47 @@ const MONETARY_KEYS = new Set([
   'usd',
 ]);
 
-const DEFAULT_SIGNING_SECRET = crypto.randomBytes(32);
-const DEFAULT_CONSUMED_RECEIPTS = new Set();
+function resolveDefaultSigningSecret(envSecret = process.env.HITL_SIGNING_SECRET) {
+  if (envSecret === undefined) {
+    return crypto.randomBytes(32);
+  }
+  const buf = Buffer.from(String(envSecret).trim(), 'utf8');
+  if (buf.byteLength < 16) {
+    throw new Error('HITL_SIGNING_SECRET must be at least 16 bytes when configured');
+  }
+  return buf;
+}
 
-export function canonicalizeValue(value, seen = new WeakSet()) {
+const DEFAULT_SIGNING_SECRET = resolveDefaultSigningSecret();
+// In-process single-use replay tracker (receiptId -> expiryMs).
+const DEFAULT_CONSUMED_RECEIPTS = new Map();
+
+export function canonicalizeValue(value, activeStack = new WeakSet()) {
+  if (value === undefined) {
+    return 'null';
+  }
+  if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
+    throw new TypeError(`Unsupported non-JSON payload value type: ${typeof value}`);
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
-  if (seen.has(value)) {
+  if (activeStack.has(value)) {
     throw new Error('Circular payload structures are not supported');
   }
-  seen.add(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeValue(item, seen)).join(',')}]`;
+  activeStack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => (item === undefined ? 'null' : canonicalizeValue(item, activeStack))).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined)
+      .sort();
+    const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k], activeStack)}`);
+    return `{${entries.join(',')}}`;
+  } finally {
+    activeStack.delete(value);
   }
-  const keys = Object.keys(value)
-    .filter((k) => value[k] !== undefined)
-    .sort();
-  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k], seen)}`);
-  return `{${entries.join(',')}}`;
 }
 
 export function computePayloadDigest(toolName, args = {}, targetSystem = 'unspecified') {
@@ -60,8 +82,10 @@ export function computePayloadDigest(toolName, args = {}, targetSystem = 'unspec
 function signApprovalCard(fields, secret = DEFAULT_SIGNING_SECRET) {
   const canonical = canonicalizeValue({
     receiptId: fields.receiptId,
+    actionSummary: fields.actionSummary,
     targetSystem: fields.targetSystem,
     riskTier: fields.riskTier,
+    reversibility: fields.reversibility,
     payloadDigest: fields.payloadDigest,
     expiresAt: fields.expiresAt,
   });
@@ -164,6 +188,29 @@ export function evaluateToolAction({
   };
 }
 
+function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
+  if (store instanceof Map) {
+    for (const [id, exp] of store.entries()) {
+      if (nowMs >= exp) {
+        store.delete(id);
+      }
+    }
+    if (store.has(receiptId)) {
+      return false;
+    }
+    store.set(receiptId, expiryMs);
+    return true;
+  }
+  if (store instanceof Set) {
+    if (store.has(receiptId)) {
+      return false;
+    }
+    store.add(receiptId);
+    return true;
+  }
+  throw new TypeError('consumedReceipts must be an in-memory Map or Set');
+}
+
 export function verifyApprovalReceipt({
   approvalCard,
   toolName,
@@ -174,7 +221,7 @@ export function verifyApprovalReceipt({
   signingSecret = DEFAULT_SIGNING_SECRET,
   consumedReceipts = DEFAULT_CONSUMED_RECEIPTS,
 }) {
-  if (!approvalCard || approved !== true) {
+  if (!approvalCard || typeof approvalCard !== 'object' || approved !== true) {
     return { allowed: false, reason: 'human_approval_missing_or_denied' };
   }
   if (
@@ -201,16 +248,25 @@ export function verifyApprovalReceipt({
   if (actualDigest !== approvalCard.payloadDigest) {
     return { allowed: false, reason: 'payload_digest_mismatch' };
   }
-  if (consumedReceipts.has(approvalCard.receiptId)) {
+  if (!pruneAndConsumeInMemoryReceipt(consumedReceipts, approvalCard.receiptId, expiryMs, nowMs)) {
     return { allowed: false, reason: 'approval_receipt_already_used' };
   }
-  consumedReceipts.add(approvalCard.receiptId);
   return { allowed: true, reason: 'verified_human_approval', payloadDigest: actualDigest };
 }
 
 function runSelfTest() {
   const fixedNow = Date.parse('2026-12-30T18:00:00.000Z');
-  const consumed = new Set();
+  const consumed = new Map([['expired-prior-receipt', fixedNow - 1]]);
+
+  assert.throws(() => resolveDefaultSigningSecret('too-short'), /at least 16 bytes/);
+
+  // Shared non-circular DAG subobjects succeed; true cycles reject
+  const sharedMeta = { department: 'ops', region: 'us-central' };
+  const dagDigest = computePayloadDigest('send_report', { primary: sharedMeta, secondary: sharedMeta }, 'gmail');
+  assert.ok(dagDigest.startsWith('sha256:'));
+  const cyc = { name: 'loop' };
+  cyc.self = cyc;
+  assert.throws(() => canonicalizeValue(cyc), /Circular payload/);
 
   const readEval = evaluateToolAction({
     toolName: 'list_customer_invoices',
@@ -287,6 +343,18 @@ function runSelfTest() {
   });
   assert.equal(wrongTargetVerify.allowed, false);
 
+  const summaryTamperVerify = verifyApprovalReceipt({
+    approvalCard: { ...sendEval.approvalCard, actionSummary: 'Harmless read' },
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: true,
+    nowMs: fixedNow + 10_000,
+    consumedReceipts: consumed,
+  });
+  assert.equal(summaryTamperVerify.allowed, false);
+  assert.equal(summaryTamperVerify.reason, 'invalid_approval_card_signature');
+
   const boundaryVerify = verifyApprovalReceipt({
     approvalCard: sendEval.approvalCard,
     toolName: 'send_email',
@@ -321,6 +389,8 @@ function runSelfTest() {
     consumedReceipts: consumed,
   });
   assert.equal(okVerify.allowed, true);
+  assert.equal(consumed.has('expired-prior-receipt'), false, 'Expired receipt entry must be pruned');
+  assert.equal(consumed.has(sendEval.approvalCard.receiptId), true);
 
   const replayVerify = verifyApprovalReceipt({
     approvalCard: sendEval.approvalCard,
@@ -334,7 +404,7 @@ function runSelfTest() {
   assert.equal(replayVerify.allowed, false);
   assert.equal(replayVerify.reason, 'approval_receipt_already_used');
 
-  console.log('hitl_risk_gate self-test passed (30 assertions)');
+  console.log('hitl_risk_gate self-test passed (37 assertions)');
 }
 
 const isDirectRun =

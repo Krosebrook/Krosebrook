@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 // Zero-dependency Node 22+ probe for Streamable HTTP MCP servers (2025-11-25 protocol).
-// Supports JSON and incremental SSE (text/event-stream) responses, MCP-Protocol-Version
-// propagation, notifications/initialized, mcp-session-id echo, /health probes, and 401/403 checks.
+// Supports JSON and incremental SSE (text/event-stream) responses across LF, CRLF, CR,
+// and mixed blank-line delimiters, server ping replies, MCP-Protocol-Version propagation,
+// notifications/initialized, mcp-session-id echo, /health probes, and 401/403 checks.
 
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+// Matches any two consecutive SSE line endings (CRLF, LF, or standalone CR), including mixed pairs such as LF+CRLF (\n\r\n).
+const SSE_EVENT_BOUNDARY_RE = /(?:\r\n|\n|\r(?!\n)){2}/;
 
 function isExpectedRpcResponse(msg, expectedId) {
   if (!msg || typeof msg !== 'object') return false;
@@ -19,7 +23,7 @@ function isExpectedRpcResponse(msg, expectedId) {
 
 function parseSseEventBlock(block) {
   const dataLines = [];
-  for (const line of block.split(/\r?\n/)) {
+  for (const line of block.split(/\r\n|\r|\n/)) {
     if (line.startsWith('data:')) {
       dataLines.push(line.slice(5).trimStart());
     }
@@ -28,7 +32,7 @@ function parseSseEventBlock(block) {
   return joined ? JSON.parse(joined) : null;
 }
 
-async function parseMcpBody(res, expectedId) {
+async function parseMcpBody(res, expectedId, onServerPing = null) {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (!contentType.includes('text/event-stream')) {
     const raw = await res.text();
@@ -53,11 +57,16 @@ async function parseMcpBody(res, expectedId) {
       }
 
       let sepMatch;
-      while ((sepMatch = /\r?\n\r?\n/.exec(buffer)) !== null) {
+      while ((sepMatch = SSE_EVENT_BOUNDARY_RE.exec(buffer)) !== null) {
         const block = buffer.slice(0, sepMatch.index);
         buffer = buffer.slice(sepMatch.index + sepMatch[0].length);
         const parsed = parseSseEventBlock(block);
-        if (parsed && isExpectedRpcResponse(parsed, expectedId)) {
+        if (!parsed) continue;
+        if (parsed.method === 'ping' && parsed.id !== undefined && typeof onServerPing === 'function') {
+          await onServerPing(parsed.id);
+          continue;
+        }
+        if (isExpectedRpcResponse(parsed, expectedId)) {
           await reader.cancel().catch(() => {});
           return { transport: 'sse', message: parsed };
         }
@@ -133,6 +142,18 @@ export async function probeMcpEndpoint(
     headers.Authorization = `Bearer ${bearerToken}`;
   }
 
+  const sendPong = async (pingId, extraSessionId = null) => {
+    const pongHeaders = { ...headers };
+    if (extraSessionId && !pongHeaders['mcp-session-id']) {
+      pongHeaders['mcp-session-id'] = extraSessionId;
+    }
+    await fetch(endpointUrl, {
+      method: 'POST',
+      headers: pongHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: pingId, result: {} }),
+    }).catch(() => {});
+  };
+
   const initId = 1;
   const initPayload = {
     jsonrpc: '2.0',
@@ -150,20 +171,25 @@ export async function probeMcpEndpoint(
     headers,
     body: JSON.stringify(initPayload),
   });
+  const initSessionHeader = initRes.headers.get('mcp-session-id');
 
-  const { transport, message: initBody } = await parseMcpBody(initRes, initId);
+  const { transport, message: initBody } = await parseMcpBody(initRes, initId, (pid) =>
+    sendPong(pid, initSessionHeader)
+  );
   if (!initRes.ok || !isExpectedRpcResponse(initBody, initId) || initBody.error) {
     throw new Error(
       `MCP initialize failed (${initRes.status}): ${JSON.stringify(initBody?.error || initBody)}`
     );
   }
 
-  const negotiatedProtocol = initBody.result?.protocolVersion ?? protocolVersion;
-  headers['MCP-Protocol-Version'] = negotiatedProtocol;
+  if (typeof initBody.result?.protocolVersion === 'string') {
+    headers['MCP-Protocol-Version'] = initBody.result.protocolVersion;
+  } else {
+    headers['MCP-Protocol-Version'] = protocolVersion;
+  }
 
-  const sessionId = initRes.headers.get('mcp-session-id');
-  if (sessionId) {
-    headers['mcp-session-id'] = sessionId;
+  if (initSessionHeader) {
+    headers['mcp-session-id'] = initSessionHeader;
   }
 
   const notifyRes = await fetch(endpointUrl, {
@@ -181,7 +207,7 @@ export async function probeMcpEndpoint(
     headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: listId, method: 'tools/list', params: {} }),
   });
-  const { message: listBody } = await parseMcpBody(listRes, listId);
+  const { message: listBody } = await parseMcpBody(listRes, listId, (pid) => sendPong(pid));
   if (!listRes.ok || !isExpectedRpcResponse(listBody, listId) || listBody.error) {
     throw new Error(
       `MCP tools/list failed (${listRes.status}): ${JSON.stringify(listBody?.error || listBody)}`
@@ -193,7 +219,7 @@ export async function probeMcpEndpoint(
     serverInfo: initBody.result?.serverInfo ?? null,
     protocolVersion: initBody.result?.protocolVersion ?? null,
     transport,
-    sessionIdPresent: Boolean(sessionId),
+    sessionIdPresent: Boolean(initSessionHeader),
     healthOk,
     authRejectedUnauthenticated,
     toolCount: rawTools.length,
@@ -204,7 +230,16 @@ export async function probeMcpEndpoint(
 async function runSelfTest() {
   let sawInitializedNotification = false;
   let sawProtocolHeader = false;
+  let sawPingReply = false;
   const openSseSockets = new Set();
+
+  // Direct unit checks on SSE boundary splitting across homogeneous and mixed delimiters
+  assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\n\n'));
+  assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\r\n\r\n'));
+  assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\r\r'));
+  assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\n\r\n'));
+  assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\r\n\n'));
+  assert.equal(SSE_EVENT_BOUNDARY_RE.test('event: message\r\ndata: {}'), false);
 
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/health') {
@@ -226,6 +261,12 @@ async function runSelfTest() {
     });
     req.on('end', () => {
       const msg = JSON.parse(raw);
+      if (msg.id === 99 && msg.result && !msg.method) {
+        sawPingReply = true;
+        res.writeHead(202);
+        res.end();
+        return;
+      }
       if (msg.method === 'notifications/initialized') {
         sawInitializedNotification = true;
         sawProtocolHeader = req.headers['mcp-protocol-version'] === '2025-11-25';
@@ -242,8 +283,11 @@ async function runSelfTest() {
             ...extraHeaders,
           });
           const serverPing = { jsonrpc: '2.0', id: 99, method: 'ping', params: {} };
-          res.write(`event: message\ndata: ${JSON.stringify(serverPing)}\n\n`);
-          res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);
+          const serverNotice = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info' } };
+          // Exercise standalone CR (\r\r) and mixed LF+CRLF (\n\r\n) on an open keep-alive SSE stream
+          res.write(`: cr-delimited comment\rdata: ${JSON.stringify(serverPing)}\r\r`);
+          res.write(`event: message\ndata: ${JSON.stringify(serverNotice)}\n\r\n`);
+          res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\r\n`);
           openSseSockets.add(res);
           req.on('close', () => openSseSockets.delete(res));
         } else {
@@ -320,8 +364,9 @@ async function runSelfTest() {
     assert.equal(sseOut.transport, 'sse');
     assert.equal(sseOut.toolCount, 2);
     assert.deepEqual(sseOut.tools, ['health_check', 'audit_repo']);
+    assert.equal(sawPingReply, true);
 
-    console.log('mcp_probe self-test passed (JSON + keep-alive SSE + ping filter + 401 gate):', JSON.stringify(jsonOut));
+    console.log('mcp_probe self-test passed (JSON + mixed-newline SSE + ping/pong + 401 gate):', JSON.stringify(jsonOut));
   } finally {
     for (const s of openSseSockets) {
       s.end();

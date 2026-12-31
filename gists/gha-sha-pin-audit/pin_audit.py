@@ -14,22 +14,47 @@ import sys
 import tempfile
 from pathlib import Path
 
-USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^#\s]+)", re.MULTILINE)
+USES_SAME_LINE_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]*)?uses[ \t]*:[ \t]*([^#\r\n\s]+)",
+    re.MULTILINE,
+)
+USES_NEXT_LINE_RE = re.compile(
+    r"^([ \t]*)(-[ \t]*)?uses[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(['\"]?(?:docker://[^\s#]+|[^\s#:]+)['\"]?)[ \t]*(?:#[^\n]*)?$",
+    re.MULTILINE,
+)
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
-PERMISSIONS_RE = re.compile(r"^permissions\s*:", re.MULTILINE)
-WRITE_ALL_RE = re.compile(
-    r"^\s*permissions\s*:\s*(?:write-all(?![\w-])|['\"]write-all['\"])\s*(?:#.*)?$",
+PERMISSIONS_RE = re.compile(r"^permissions[ \t]*:", re.MULTILINE)
+WRITE_ALL_SAME_LINE_RE = re.compile(
+    r"^[ \t]*permissions[ \t]*:[ \t]*(?:write-all(?![\w-])|['\"]write-all['\"])[ \t]*(?:#[^\n]*)?$",
     re.MULTILINE | re.IGNORECASE,
 )
-BLOCK_SCALAR_OPEN_RE = re.compile(r"^(\s*)(?:-\s*)?[A-Za-z0-9_-]+\s*:\s*[|>][0-9+-]*\s*(?:#.*)?$")
+WRITE_ALL_NEXT_LINE_RE = re.compile(
+    r"^([ \t]*)(-[ \t]*)?permissions[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(?:write-all(?![\w-])|['\"]write-all['\"])[ \t]*(?:#[^\n]*)?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+BLOCK_SCALAR_OPEN_RE = re.compile(
+    r"^([ \t]*)(-[ \t]*)?([A-Za-z0-9_-]+)[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$"
+)
 
 
-def strip_comments_and_block_scalars(text: str) -> str:
+def strip_comments_and_block_scalars(text: str) -> tuple[str, list[tuple[str, int, str]]]:
+    """Strip full-line comments and block scalars while capturing folded permissions/uses values."""
     out_lines: list[str] = []
     block_indent: int | None = None
+    block_key: str | None = None
+    block_start_line: int = 0
+    block_values: list[str] = []
+    folded_scalars: list[tuple[str, int, str]] = []
 
-    for line in text.splitlines():
-        stripped = line.lstrip()
+    def flush_folded_block() -> None:
+        nonlocal block_key, block_values
+        if block_key and block_key.lower() in ("permissions", "uses") and block_values:
+            folded_scalars.append((block_key.lower(), block_start_line, " ".join(block_values).strip()))
+        block_key = None
+        block_values = []
+
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip(" \t")
         if not stripped or stripped.startswith("#"):
             out_lines.append("")
             continue
@@ -37,37 +62,85 @@ def strip_comments_and_block_scalars(text: str) -> str:
         indent = len(line) - len(stripped)
         if block_indent is not None:
             if indent > block_indent:
+                if block_key and block_key.lower() in ("permissions", "uses"):
+                    block_values.append(stripped.strip())
                 out_lines.append("")
                 continue
+            flush_folded_block()
             block_indent = None
 
         bmatch = BLOCK_SCALAR_OPEN_RE.match(line)
         if bmatch:
-            block_indent = len(bmatch.group(1))
-            out_lines.append(line)
+            lead = bmatch.group(1)
+            dash = bmatch.group(2) or ""
+            key = bmatch.group(3)
+            # In YAML compact list-item mappings (`- run: |`), sibling keys sit at the key column after `- `.
+            block_indent = len(lead) + len(dash)
+            block_key = key
+            block_start_line = idx
+            block_values = []
+            if key.lower() == "uses":
+                out_lines.append("")
+            else:
+                out_lines.append(f"{lead}{dash}{key}: __block_scalar__")
             continue
 
         out_lines.append(line)
 
-    return "\n".join(out_lines)
+    flush_folded_block()
+    return "\n".join(out_lines), folded_scalars
+
+
+def _check_action_ref(ref_raw: str, line_no: int, label: str, out: list[tuple[int, str]]) -> None:
+    ref = ref_raw.strip("\"'")
+    if ref == "__block_scalar__" or ref.startswith("./") or ref.startswith("docker://"):
+        return
+    if not SHA_PIN_RE.match(ref):
+        out.append((line_no, f"{label}:L{line_no}: unpinned action reference '{ref}'"))
 
 
 def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
-    findings: list[str] = []
-    cleaned = strip_comments_and_block_scalars(text)
+    text = text.lstrip("\ufeff")
+    numbered_findings: list[tuple[int, str]] = []
+    cleaned, folded_scalars = strip_comments_and_block_scalars(text)
+
     if not PERMISSIONS_RE.search(cleaned):
-        findings.append(f"{label}: missing top-level 'permissions:' block")
-    for match in WRITE_ALL_RE.finditer(cleaned):
+        numbered_findings.append((0, f"{label}: missing top-level 'permissions:' block"))
+
+    for match in WRITE_ALL_SAME_LINE_RE.finditer(cleaned):
         line = cleaned.count("\n", 0, match.start()) + 1
-        findings.append(f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited")
-    for match in USES_RE.finditer(cleaned):
-        ref = match.group(1).strip("\"'")
-        if ref.startswith("./") or ref.startswith("docker://"):
-            continue
-        if not SHA_PIN_RE.match(ref):
+        numbered_findings.append((line, f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited"))
+
+    for match in WRITE_ALL_NEXT_LINE_RE.finditer(cleaned):
+        key_indent = len(match.group(1)) + len(match.group(2) or "")
+        val_indent = len(match.group(3))
+        if val_indent > key_indent:
             line = cleaned.count("\n", 0, match.start()) + 1
-            findings.append(f"{label}:L{line}: unpinned action reference '{ref}'")
-    return findings
+            numbered_findings.append((line, f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited"))
+
+    for key, line_no, val in folded_scalars:
+        if key == "permissions":
+            norm = val.strip().strip("\"'").lower()
+            if norm == "write-all":
+                numbered_findings.append(
+                    (line_no, f"{label}:L{line_no}: overly broad 'permissions: write-all' is prohibited")
+                )
+        elif key == "uses":
+            _check_action_ref(val, line_no, label, numbered_findings)
+
+    for match in USES_SAME_LINE_RE.finditer(cleaned):
+        line = cleaned.count("\n", 0, match.start()) + 1
+        _check_action_ref(match.group(1), line, label, numbered_findings)
+
+    for match in USES_NEXT_LINE_RE.finditer(cleaned):
+        key_indent = len(match.group(1)) + len(match.group(2) or "")
+        val_indent = len(match.group(3))
+        if val_indent > key_indent:
+            line = cleaned.count("\n", 0, match.start()) + 1
+            _check_action_ref(match.group(4), line, label, numbered_findings)
+
+    numbered_findings.sort(key=lambda item: item[0])
+    return [msg for _, msg in numbered_findings]
 
 
 def audit_path(target: Path) -> list[str]:
@@ -93,7 +166,8 @@ def run_self_test() -> int:
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - uses: ./local-action\n"
-        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        "      - uses:\n"
+        "          actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         "      - run: |\n"
         "          echo 'permissions: write-all inside block scalar must not trigger'\n"
     )
@@ -105,9 +179,25 @@ def run_self_test() -> int:
         "  test:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
+        "      # preceding comment must preserve line 9 on uses\n"
         "      - uses: actions/checkout@v4\n"
     )
-    for raw_val in ("write-all", '"write-all"', "'write-all'"):
+    step_sibling_after_run_yml = (
+        "name: ci\n"
+        "on: [push]\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          echo 'step starts with list-item run block'\n"
+        "        uses: actions/checkout@v4\n"
+        "      - uses:\n"
+        "          actions/setup-node@v4\n"
+    )
+    for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all", "\n  write-all"):
         wf = (
             "name: ci\n"
             "on: [push]\n"
@@ -119,16 +209,23 @@ def run_self_test() -> int:
             "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         )
         hits = audit_workflow_text(wf, "write_all.yml")
-        assert len(hits) == 1 and "write-all" in hits[0], f"Expected write-all hit for {raw_val}, got {hits}"
+        assert len(hits) == 1 and "write-all" in hits[0], f"Expected write-all hit for {raw_val!r}, got {hits}"
 
     assert audit_workflow_text(clean_yml, "clean.yml") == []
     dirty_hits = audit_workflow_text(dirty_yml, "dirty.yml")
     assert len(dirty_hits) == 2, f"Expected 2 findings, got {dirty_hits}"
+    assert any(":L9:" in h for h in dirty_hits), f"Expected exact L9 line location, got {dirty_hits}"
+
+    sibling_hits = audit_workflow_text(step_sibling_after_run_yml, "sibling.yml")
+    assert len(sibling_hits) == 2, f"Expected 2 unpinned findings (post-run sibling + next-line uses), got {sibling_hits}"
+    assert any(":L11:" in h and "actions/checkout@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
+    assert any(":L12:" in h and "actions/setup-node@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
+
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean+block-scalar=0, dirty=2, quoted/unquoted write-all=3)")
+    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+multiline=2, write-all=5 forms)")
     return 0
 
 
