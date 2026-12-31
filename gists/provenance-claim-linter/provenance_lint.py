@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(.+)$")
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$")
 PROVENANCE_TAG_RE = re.compile(r"\[(?:SOURCED|GENERATED)(?:\s*:[^\]]+)?\]")
 QUANT_CLAIM_RE = re.compile(
     r"(?:"
@@ -38,7 +38,7 @@ REQUIRED_FOOTER_TOKENS = ("CLAIMS", "COUNTEREXAMPLE", "CONTRADICTIONS")
 def has_labeled_footer_token(lines: list[str], token: str) -> bool:
     heading_re = re.compile(rf"^\s*#{{1,6}}\s+.*\b{token}\b", re.IGNORECASE)
     label_re = re.compile(
-        rf"^\s*(?:(?:[-*+]|\d+\.)\s+)?\*{{0,2}}{token}\*{{0,2}}\s*[:\-]",
+        rf"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\*{{0,2}}{token}\*{{0,2}}\s*[:\-]",
         re.IGNORECASE,
     )
     return any(heading_re.match(line) or label_re.match(line) for line in lines)
@@ -95,7 +95,7 @@ def run_self_test() -> int:
 
 - `[SOURCED: wrk benchmark run #42]` Edge worker p95 latency measured 18ms at 450 req/s.
 - `[GENERATED: capacity estimate]` Caching static manifests should cut cold reads by 65%.
-- `[SOURCED: NVD]` Patched dependency resolves CVE-2026-10421 before release.
+1) `[SOURCED: NVD]` Patched dependency resolves CVE-2026-10421 before release.
 
 ````markdown
 ```bash
@@ -114,7 +114,7 @@ def run_self_test() -> int:
 This prose paragraph mentions claims, counterexample, and contradictions casually without labeled sections.
 
 - Edge worker latency dropped to 14ms after the patch.
-- Annual cloud spend will fall by $2,400 across staging environments.
+1) Annual cloud spend will fall by $2,400 across staging environments.
 - Upgrade mitigates CVE-2026-10421 across worker nodes.
 """
 
