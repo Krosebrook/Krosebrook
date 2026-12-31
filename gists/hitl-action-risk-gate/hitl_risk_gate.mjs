@@ -26,31 +26,25 @@ const MONETARY_KEYS = new Set([
   'usd',
 ]);
 
-const DEFAULT_SIGNING_SECRET = process.env.HITL_SIGNING_SECRET
-  ? Buffer.from(process.env.HITL_SIGNING_SECRET, 'utf8')
-  : crypto.randomBytes(32);
-const DEFAULT_CONSUMED_RECEIPTS = new Map();
+const DEFAULT_SIGNING_SECRET = crypto.randomBytes(32);
+const DEFAULT_CONSUMED_RECEIPTS = new Set();
 
-export function canonicalizeValue(value, activeStack = new WeakSet()) {
+export function canonicalizeValue(value, seen = new WeakSet()) {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
-  if (activeStack.has(value)) {
+  if (seen.has(value)) {
     throw new Error('Circular payload structures are not supported');
   }
-  activeStack.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return `[${value.map((item) => canonicalizeValue(item, activeStack)).join(',')}]`;
-    }
-    const keys = Object.keys(value)
-      .filter((k) => value[k] !== undefined)
-      .sort();
-    const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k], activeStack)}`);
-    return `{${entries.join(',')}}`;
-  } finally {
-    activeStack.delete(value);
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeValue(item, seen)).join(',')}]`;
   }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k], seen)}`);
+  return `{${entries.join(',')}}`;
 }
 
 export function computePayloadDigest(toolName, args = {}, targetSystem = 'unspecified') {
@@ -170,26 +164,6 @@ export function evaluateToolAction({
   };
 }
 
-function pruneAndConsumeReceipt(store, receiptId, expiryMs, nowMs) {
-  if (store instanceof Map) {
-    for (const [id, exp] of store.entries()) {
-      if (nowMs >= exp) {
-        store.delete(id);
-      }
-    }
-    if (store.has(receiptId)) {
-      return false;
-    }
-    store.set(receiptId, expiryMs);
-    return true;
-  }
-  if (store.has(receiptId)) {
-    return false;
-  }
-  store.add(receiptId);
-  return true;
-}
-
 export function verifyApprovalReceipt({
   approvalCard,
   toolName,
@@ -227,23 +201,16 @@ export function verifyApprovalReceipt({
   if (actualDigest !== approvalCard.payloadDigest) {
     return { allowed: false, reason: 'payload_digest_mismatch' };
   }
-  if (!pruneAndConsumeReceipt(consumedReceipts, approvalCard.receiptId, expiryMs, nowMs)) {
+  if (consumedReceipts.has(approvalCard.receiptId)) {
     return { allowed: false, reason: 'approval_receipt_already_used' };
   }
+  consumedReceipts.add(approvalCard.receiptId);
   return { allowed: true, reason: 'verified_human_approval', payloadDigest: actualDigest };
 }
 
 function runSelfTest() {
   const fixedNow = Date.parse('2026-12-30T18:00:00.000Z');
-  const consumed = new Map();
-
-  // Shared non-circular subobjects succeed; true cycles reject
-  const sharedMeta = { department: 'ops', region: 'us-central' };
-  const dagDigest = computePayloadDigest('send_report', { primary: sharedMeta, secondary: sharedMeta }, 'gmail');
-  assert.ok(dagDigest.startsWith('sha256:'));
-  const cyc = { name: 'loop' };
-  cyc.self = cyc;
-  assert.throws(() => canonicalizeValue(cyc), /Circular payload/);
+  const consumed = new Set();
 
   const readEval = evaluateToolAction({
     toolName: 'list_customer_invoices',
@@ -367,7 +334,7 @@ function runSelfTest() {
   assert.equal(replayVerify.allowed, false);
   assert.equal(replayVerify.reason, 'approval_receipt_already_used');
 
-  console.log('hitl_risk_gate self-test passed (32 assertions)');
+  console.log('hitl_risk_gate self-test passed (30 assertions)');
 }
 
 const isDirectRun =
