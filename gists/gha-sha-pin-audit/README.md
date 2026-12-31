@@ -1,12 +1,12 @@
 # gha-sha-pin-audit
 
-Zero-dependency Python 3.12 scanner enforcing supply-chain pinning and least-privilege `GITHUB_TOKEN` defaults across `.github/workflows/*.yml`.
+Zero-dependency Python 3.12 scanner enforcing supply-chain pinning and least-privilege `GITHUB_TOKEN` defaults across YAML workflows under `.github/workflows/` (`*.yml` and `*.yaml`).
 
 ## Rules enforced
 
-1. **Top-level `permissions:` block required:** Fails if a workflow relies on implicit repository token defaults (commented-out `# permissions:` lines are ignored).
-2. **No `permissions: write-all`:** Rejects blanket write grants across scopes.
-3. **Full 40-character commit SHA pinning:** Rejects mutable tag or branch references (`@v4`, `@main`) on third-party `uses:` steps while allowing repository-local `./` actions.
+1. Requires a top-level `permissions:` block and fails if a workflow relies on implicit repository token defaults (commented-out `# permissions:` lines and `run: |` block-scalar scripts are ignored).
+2. Rejects blanket `permissions: write-all` grants in both unquoted and quoted YAML scalar forms across workflow and job scopes.
+3. Enforces full 40-character commit SHA pinning on third-party action repository `uses:` steps (`@v4` and `@main` are rejected), while allowing repository-local `./` actions and `docker://` container URI references.
 
 ## Usage
 

@@ -17,19 +17,44 @@ from pathlib import Path
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^#\s]+)", re.MULTILINE)
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
 PERMISSIONS_RE = re.compile(r"^permissions\s*:", re.MULTILINE)
-WRITE_ALL_RE = re.compile(r"^\s*permissions\s*:\s*write-all\b", re.MULTILINE | re.IGNORECASE)
+WRITE_ALL_RE = re.compile(
+    r"^\s*permissions\s*:\s*(?:write-all(?![\w-])|['\"]write-all['\"])\s*(?:#.*)?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+BLOCK_SCALAR_OPEN_RE = re.compile(r"^(\s*)(?:-\s*)?[A-Za-z0-9_-]+\s*:\s*[|>][0-9+-]*\s*(?:#.*)?$")
 
 
-def strip_comment_lines(text: str) -> str:
-    return "\n".join(
-        "" if line.lstrip().startswith("#") else line
-        for line in text.splitlines()
-    )
+def strip_comments_and_block_scalars(text: str) -> str:
+    out_lines: list[str] = []
+    block_indent: int | None = None
+
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append("")
+            continue
+
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if indent > block_indent:
+                out_lines.append("")
+                continue
+            block_indent = None
+
+        bmatch = BLOCK_SCALAR_OPEN_RE.match(line)
+        if bmatch:
+            block_indent = len(bmatch.group(1))
+            out_lines.append(line)
+            continue
+
+        out_lines.append(line)
+
+    return "\n".join(out_lines)
 
 
 def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
     findings: list[str] = []
-    cleaned = strip_comment_lines(text)
+    cleaned = strip_comments_and_block_scalars(text)
     if not PERMISSIONS_RE.search(cleaned):
         findings.append(f"{label}: missing top-level 'permissions:' block")
     for match in WRITE_ALL_RE.finditer(cleaned):
@@ -69,6 +94,8 @@ def run_self_test() -> int:
         "    steps:\n"
         "      - uses: ./local-action\n"
         "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        "      - run: |\n"
+        "          echo 'permissions: write-all inside block scalar must not trigger'\n"
     )
     dirty_yml = (
         "name: ci\n"
@@ -80,26 +107,28 @@ def run_self_test() -> int:
         "    steps:\n"
         "      - uses: actions/checkout@v4\n"
     )
-    write_all_yml = (
-        "name: ci\n"
-        "on: [push]\n"
-        "permissions: write-all\n"
-        "jobs:\n"
-        "  test:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
-    )
+    for raw_val in ("write-all", '"write-all"', "'write-all'"):
+        wf = (
+            "name: ci\n"
+            "on: [push]\n"
+            f"permissions: {raw_val}\n"
+            "jobs:\n"
+            "  test:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        )
+        hits = audit_workflow_text(wf, "write_all.yml")
+        assert len(hits) == 1 and "write-all" in hits[0], f"Expected write-all hit for {raw_val}, got {hits}"
+
     assert audit_workflow_text(clean_yml, "clean.yml") == []
     dirty_hits = audit_workflow_text(dirty_yml, "dirty.yml")
     assert len(dirty_hits) == 2, f"Expected 2 findings, got {dirty_hits}"
-    write_hits = audit_workflow_text(write_all_yml, "write_all.yml")
-    assert len(write_hits) == 1 and "write-all" in write_hits[0], f"Unexpected: {write_hits}"
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean=0, dirty=2, write-all=1)")
+    print("pin_audit self-test passed (clean+block-scalar=0, dirty=2, quoted/unquoted write-all=3)")
     return 0
 
 

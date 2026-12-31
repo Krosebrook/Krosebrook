@@ -4,21 +4,21 @@ Copy into `.claude/HANDOFF.md` (or `.agent/HANDOFF.md`) at context compaction bo
 
 ## 1. Repository and runtime snapshot
 
-- Repository: `owner/repo`
-- Branch: `main`
-- Verified HEAD SHA (40-char): `0000000000000000000000000000000000000000`
+- Repository: `<owner/repo>`
+- Branch: `<branch-name>`
+- Verified HEAD SHA (40-char): `<40-char-commit-sha>`
 - Base branch / upstream target: `origin/main`
-- Working tree clean (`git status --short` empty): `yes`
-- Runtime versions verified: `Node v22.x / Python 3.12.x`
-- Latest passing test or CI command: `npm test` (exit `0`)
-- CI check run URL (if pushed): `https://github.com/owner/repo/actions/runs/00000000000`
+- Working tree clean (`git status --short` empty): `<yes|no>`
+- Runtime versions verified: `<Node v22.x / Python 3.12.x>`
+- Latest passing test or CI command: `<command>` (exit `<0|nonzero>`)
+- CI check run URL (if pushed): `<actions-run-url>`
 
 ## 2. Completed checkpoints in this session
 
 | Slice | File paths modified | Behavior verified | Verification command & exit status |
 | :--- | :--- | :--- | :--- |
-| `1` | `src/example.ts`, `tests/example.test.ts` | Rejects unauthenticated requests with HTTP `401` | `npm test -- example.test.ts` -> `exit 0 (4 passed)` |
-| `2` | `.github/workflows/ci.yml` | Pinned all third-party actions to 40-char commit SHAs | `python3 pin_audit.py .github/workflows` -> `exit 0` |
+| `<slice-1>` | `<path/to/file, path/to/test>` | `<concrete behavior verified>` | `<test command>` -> `exit <code (count)>` |
+| `<slice-2>` | `<path/to/workflow>` | `<invariant verified>` | `<audit command>` -> `exit <code>` |
 
 ## 3. Provenance ledger (`[SOURCED]` vs `[GENERATED]`)
 
@@ -27,7 +27,7 @@ Copy into `.claude/HANDOFF.md` (or `.agent/HANDOFF.md`) at context compaction bo
 
 ## 4. Rollback and recovery receipt
 
-- Safe rollback target SHA: `0000000000000000000000000000000000000000`
+- Safe rollback target SHA: `<40-char-rollback-sha>`
 - Exact revert command if regression surfaces: `git revert --no-edit <commit-sha>`
 - External state mutated outside Git (migrations, DNS, secrets, gists): `none` (or list exact IDs and reversal commands)
 
@@ -38,7 +38,7 @@ Copy into `.claude/HANDOFF.md` (or `.agent/HANDOFF.md`) at context compaction bo
 
 ## 6. Next-session startup checklist
 
-1. Run `git status --short && git rev-parse HEAD` and confirm the SHA matches Section 1.
-2. Execute the baseline test command **before** editing files so pre-existing failures are isolated from new edits.
+1. Run `git status --short`, `git branch --show-current`, and `git rev-parse HEAD`; confirm the working tree is clean and both branch and SHA match Section 1 before editing.
+2. Execute the baseline test command before editing files so pre-existing failures stay isolated from new edits.
 3. Keep `[SOURCED]` facts separate from `[GENERATED]` estimates in commit and PR notes.
 4. Never commit `.env` files, raw bearer tokens, or mutable GitHub Actions tags (`@v4`, `@main`).

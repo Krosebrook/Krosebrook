@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 
 /**
  * AccessibleCombobox - WAI-ARIA 1.2 & WCAG 2.2 AA editable combobox
@@ -7,13 +7,14 @@ import React, { useId, useMemo, useState } from 'react';
  * Screen-reader & keyboard safeguards:
  * - Implements role="combobox" on <input> with aria-expanded, aria-controls,
  *   aria-autocomplete="list", and aria-activedescendant tracking virtual focus.
- * - Full keyboard navigation: ArrowDown, ArrowUp, Home, End, Enter, Escape.
+ * - Full keyboard navigation: ArrowDown, ArrowUp, Home, End, Enter (IME-safe), Escape.
+ * - Scrolls the active option into view and reconciles selection state on free-text edits.
  * - Polite live-region status announces filtered option count without stealing focus.
  * - >= 44px touch targets on both input and option rows.
  */
 export function AccessibleCombobox({
   label,
-  options = [], // Array<{ id: string, label: string }>
+  options = [],
   onSelect,
   placeholder = 'Type to filter...',
 }) {
@@ -36,6 +37,14 @@ export function AccessibleCombobox({
     isOpen && activeIndex >= 0 && activeIndex < filtered.length ? filtered[activeIndex] : null;
   const activeOptionDomId = activeOption ? `${baseId}-opt-${activeOption.id}` : undefined;
 
+  useEffect(() => {
+    if (!isOpen || !activeOptionDomId || typeof document === 'undefined') return;
+    const el = document.getElementById(activeOptionDomId);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [isOpen, activeOptionDomId]);
+
   function commitSelection(option) {
     setQuery(option.label);
     setSelectedId(option.id);
@@ -45,13 +54,14 @@ export function AccessibleCombobox({
   }
 
   function handleKeyDown(event) {
+    const composing = Boolean(event.nativeEvent?.isComposing || event.isComposing);
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
         setActiveIndex(filtered.length > 0 ? 0 : -1);
       } else if (filtered.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % filtered.length);
+        setActiveIndex((prev) => (prev < 0 ? 0 : (prev + 1) % filtered.length));
       }
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
@@ -67,7 +77,7 @@ export function AccessibleCombobox({
     } else if (event.key === 'End' && isOpen && filtered.length > 0) {
       event.preventDefault();
       setActiveIndex(filtered.length - 1);
-    } else if (event.key === 'Enter' && activeOption) {
+    } else if (event.key === 'Enter' && !composing && activeOption) {
       event.preventDefault();
       commitSelection(activeOption);
     } else if (event.key === 'Escape' && isOpen) {
@@ -100,14 +110,22 @@ export function AccessibleCombobox({
         value={query}
         placeholder={placeholder}
         onFocus={() => setIsOpen(true)}
+        onClick={() => setIsOpen(true)}
         onBlur={() => {
           setIsOpen(false);
           setActiveIndex(-1);
         }}
         onChange={(e) => {
-          setQuery(e.target.value);
+          const nextValue = e.target.value;
+          setQuery(nextValue);
           setIsOpen(true);
-          setActiveIndex(0);
+          setActiveIndex(-1);
+          if (selectedId !== null) {
+            const currentSelected = options.find((opt) => opt.id === selectedId);
+            if (!currentSelected || currentSelected.label !== nextValue) {
+              setSelectedId(null);
+            }
+          }
         }}
         onKeyDown={handleKeyDown}
         style={{
@@ -156,7 +174,6 @@ export function AccessibleCombobox({
                 role="option"
                 aria-selected={isSelected}
                 onMouseDown={(e) => {
-                  // Prevent input blur before selection commits
                   e.preventDefault();
                   commitSelection(option);
                 }}

@@ -5,7 +5,7 @@ import React, { useId } from 'react';
  *
  * Screen-reader, keyboard, & motor safeguards:
  * - Uses a native <button type="button" role="switch" aria-checked={checked}> so Space and
- *   Enter work natively without synthetic key handlers or non-semantic <div onClick> traps.
+ *   Enter work natively without synthetic key handlers or non-semantic clickable div wrappers.
  * - Includes explicit On/Off visual glyph markers so state never relies on color alone (WCAG 1.4.1).
  * - Guarantees >= 44px touch target height (WCAG 2.5.8).
  */

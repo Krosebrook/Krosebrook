@@ -1,17 +1,17 @@
 # hitl-action-risk-gate
 
-Zero-dependency Node 22+ deterministic pre-execution risk classifier and SHA-256 approval-receipt verifier for AI agent and MCP tool invocations.
+Zero-dependency Node 22+ deterministic pre-execution risk classifier and HMAC-signed, single-use SHA-256 approval-receipt verifier for AI agent and MCP tool invocations.
 
 ## How it works
 
-1. **Zero-token risk tiering:** Classifies tool calls before execution into `read_only` (`allow`), `draft_only` (`stage_draft`), `external_write` (`pause_for_human_approval`), or `financial_or_destructive` (`pause_for_human_approval`), failing closed on unknown tool verbs or positive monetary fields (`amount`, `amount_cents`, `total`).
-2. **5-field approval card:** Emits `actionSummary`, `targetSystem`, `riskTier`, `reversibility`, `payloadDigest`, and `expiresAt` TTL whenever human sign-off is required.
-3. **Tamper-evident SHA-256 payload binding:** Canonicalizes nested JSON arguments (key-order invariant) so an approved action is immediately rejected if any recipient, amount, or parameter changes between human approval and execution.
+1. Classifies tool calls before execution into `read_only` (`allow`), `draft_only` (`stage_draft`), `external_write` (`pause_for_human_approval`), or `financial_or_destructive` (`pause_for_human_approval`), checking destructive verbs, positive monetary fields (`amount`, `amount_cents`, `total`), and external write verbs ahead of read prefixes and failing closed on unknown verbs.
+2. Emits an HMAC-signed single-use approval card (`receiptId`, `actionSummary`, `targetSystem`, `riskTier`, `reversibility`, `payloadDigest`, `expiresAt`, `signature`) whenever human sign-off is required.
+3. Binds `toolName`, `targetSystem`, and canonicalized nested JSON arguments (key-order invariant) into a SHA-256 digest and rejects tampered payloads, swapped target systems, expired timestamps (`nowMs >= expiresAt`), non-boolean approval flags, forged signatures, and replayed receipts.
 
 ## Usage
 
 ```bash
-# Run built-in 14-assertion verification suite
+# Run built-in verification suite
 node gists/hitl-action-risk-gate/hitl_risk_gate.mjs --self-test
 
 # Evaluate a sample tool call from the CLI
@@ -34,6 +34,7 @@ if (gate.decision === 'pause_for_human_approval') {
     approvalCard: gate.approvalCard,
     toolName: 'send_email',
     proposedArgs: { to: 'owner@example.com', subject: 'Weekly dispatch' },
+    targetSystem: 'gmail',
     approved: true,
   });
 }

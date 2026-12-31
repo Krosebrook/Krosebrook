@@ -23,31 +23,65 @@ run_or_echo() {
 
 load_existing_gists() {
   if [[ "${MODE}" == "--apply" && -z "${GIST_INDEX_JSON}" ]]; then
-    GIST_INDEX_JSON="$(gh api '/gists?per_page=100')"
+    GIST_INDEX_JSON="$(gh api '/gists?per_page=100' --paginate | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+dec = json.JSONDecoder()
+idx, n = 0, len(raw)
+merged = []
+while idx < n:
+    while idx < n and raw[idx].isspace():
+        idx += 1
+    if idx >= n:
+        break
+    page, idx = dec.raw_decode(raw, idx)
+    if isinstance(page, list):
+        merged.extend(page)
+print(json.dumps(merged))
+')"
   fi
 }
 
-find_gist_id_by_filename() {
-  local target_file="$1"
+find_gist_id_for_pack() {
+  local pack_slug="$1"
+  local target_file="$2"
   if [[ "${MODE}" != "--apply" || -z "${GIST_INDEX_JSON}" ]]; then
     return 0
   fi
   GIST_INDEX_JSON="${GIST_INDEX_JSON}" python3 -c '
 import json, os, sys
-target = sys.argv[1]
+from pathlib import Path
+
+slug, target = sys.argv[1], sys.argv[2]
+manifest = json.loads(Path("gists/MANIFEST.json").read_text(encoding="utf-8"))
+for pack in manifest.get("publishable_gist_packs", []):
+    if pack.get("slug") == slug and pack.get("gist_id"):
+        print(pack["gist_id"])
+        sys.exit(0)
+
 items = json.loads(os.environ.get("GIST_INDEX_JSON", "[]"))
+matches = []
 for gist in items:
+    if not gist.get("public", False):
+        continue
     files = gist.get("files") or {}
-    if target in files:
-        print(gist["id"])
-        break
-' "${target_file}"
+    desc = (gist.get("description") or "").strip()
+    if target in files and desc.startswith(f"{slug}:"):
+        matches.append(gist["id"])
+
+if len(matches) > 1:
+    print(f"Ambiguous public gists matching {slug} ({target}): {matches}", file=sys.stderr)
+    sys.exit(1)
+if len(matches) == 1:
+    print(matches[0])
+' "${pack_slug}" "${target_file}"
 }
 
 sync_pack() {
-  local primary_name="$1"
-  local description="$2"
-  shift 2
+  local pack_slug="$1"
+  local primary_name="$2"
+  local description="$3"
+  shift 3
   local files=("$@")
 
   if [[ "${MODE}" != "--apply" ]]; then
@@ -57,16 +91,15 @@ sync_pack() {
 
   load_existing_gists
   local existing_id
-  existing_id="$(find_gist_id_by_filename "${primary_name}")"
+  existing_id="$(find_gist_id_for_pack "${pack_slug}" "${primary_name}")"
 
   if [[ -n "${existing_id}" ]]; then
-    echo "Updating existing gist ${existing_id} (${primary_name})..."
-    gh gist edit "${existing_id}" --desc "${description}"
+    echo "Updating existing gist ${existing_id} (${pack_slug})..."
     for f in "${files[@]}"; do
-      gh gist edit "${existing_id}" --add "${f}"
+      gh gist edit "${existing_id}" --add "${f}" --desc "${description}"
     done
   else
-    echo "Creating new public gist for ${primary_name}..."
+    echo "Creating new public gist for ${pack_slug} (${primary_name})..."
     gh gist create "${files[@]}" --public --desc "${description}"
   fi
 }
@@ -101,33 +134,33 @@ python3 gists/provenance-claim-linter/provenance_lint.py --self-test
 node gists/wcag-react-primitives/verify_primitives.mjs --self-test
 
 echo "2. Syncing curated public CLI and governance gist packs..."
-sync_pack "mcp_probe.mjs" \
+sync_pack "mcp-streamable-http-probe" "mcp_probe.mjs" \
   "mcp-streamable-http-probe: Zero-dependency Node 22 JSON-RPC + SSE probe for Streamable HTTP MCP servers (2025-11-25)" \
   gists/mcp-streamable-http-probe/mcp_probe.mjs \
   gists/mcp-streamable-http-probe/README.md
 
-sync_pack "pin_audit.py" \
+sync_pack "gha-sha-pin-audit" "pin_audit.py" \
   "gha-sha-pin-audit: Zero-dependency Python 3 scanner for 40-char commit SHA pinning and permissions blocks in GitHub Actions" \
   gists/gha-sha-pin-audit/pin_audit.py \
   gists/gha-sha-pin-audit/README.md
 
-sync_pack "ssrf_guard.mjs" \
-  "dns-ssrf-guard: Pre-flight DNS and 128-bit IPv4/IPv6 CWE-918 SSRF guard for outbound webhook and MCP clients in Node 22+" \
+sync_pack "dns-ssrf-guard" "ssrf_guard.mjs" \
+  "dns-ssrf-guard: Pre-flight DNS and IPv4/128-bit IPv6 CWE-918 SSRF guard for outbound webhook and MCP clients in Node 22+" \
   gists/dns-ssrf-guard/ssrf_guard.mjs \
   gists/dns-ssrf-guard/README.md
 
-sync_pack "rls_audit.py" \
+sync_pack "supabase-rls-policy-audit" "rls_audit.py" \
   "supabase-rls-policy-audit: Zero-dependency Python 3 SQL scanner verifying Supabase ENABLE ROW LEVEL SECURITY and UPDATE WITH CHECK clauses" \
   gists/supabase-rls-policy-audit/rls_audit.py \
   gists/supabase-rls-policy-audit/README.md
 
-sync_pack "hitl_risk_gate.mjs" \
-  "hitl-action-risk-gate: Deterministic pre-execution AI tool risk classifier with 5-field approval cards and SHA-256 payload digests" \
+sync_pack "hitl-action-risk-gate" "hitl_risk_gate.mjs" \
+  "hitl-action-risk-gate: Deterministic pre-execution AI tool risk classifier with signed single-use approval cards and SHA-256 payload digests" \
   gists/hitl-action-risk-gate/hitl_risk_gate.mjs \
   gists/hitl-action-risk-gate/README.md
 
-sync_pack "provenance_lint.py" \
-  "provenance-claim-linter: Zero-dependency Python 3 Markdown linter requiring [SOURCED] or [GENERATED] tags on quantitative audit claims" \
+sync_pack "provenance-claim-linter" "provenance_lint.py" \
+  "provenance-claim-linter: Zero-dependency Python 3 Markdown linter requiring [SOURCED] or [GENERATED] tags on quantitative list assertions" \
   gists/provenance-claim-linter/provenance_lint.py \
   gists/provenance-claim-linter/README.md
 

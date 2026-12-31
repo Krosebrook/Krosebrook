@@ -4,9 +4,8 @@ import React, { useId } from 'react';
  * LabeledInput - WCAG 2.2 AA form field primitive (Gist 258b94c144024361edc319af297376e0).
  *
  * Screen-reader & touch safeguards:
- * - Programmatically associates <label htmlFor>, hint text, and validation error via useId().
- * - Merges hintId and errorId into aria-describedby only when rendered so screen readers
- *   never reference dangling IDs.
+ * - Programmatically associates <label htmlFor>, caller aria-describedby, hint text,
+ *   and validation error via useId().
  * - Sets aria-invalid={Boolean(error)} and announces validation failures via role="alert".
  * - Enforces >= 44px minimum control height (WCAG 2.5.8 Target Size).
  */
@@ -24,7 +23,8 @@ export function LabeledInput({
   const hintId = `${inputId}-hint`;
   const errorId = `${inputId}-error`;
 
-  const describedBy = [hint ? hintId : null, error ? errorId : null]
+  const { style: callerStyle, 'aria-describedby': callerDescribedBy, ...restInputProps } = inputProps;
+  const describedBy = [callerDescribedBy, hint ? hintId : null, error ? errorId : null]
     .filter(Boolean)
     .join(' ') || undefined;
 
@@ -60,7 +60,7 @@ export function LabeledInput({
       ) : null}
 
       <input
-        {...inputProps}
+        {...restInputProps}
         id={inputId}
         type={type}
         required={required}
@@ -68,7 +68,6 @@ export function LabeledInput({
         aria-invalid={error ? 'true' : undefined}
         aria-describedby={describedBy}
         style={{
-          minHeight: '44px',
           padding: '10px 12px',
           fontSize: '1rem',
           lineHeight: 1.4,
@@ -76,7 +75,8 @@ export function LabeledInput({
           backgroundColor: '#ffffff',
           border: `2px solid ${error ? '#b91c1c' : '#64748b'}`,
           borderRadius: '6px',
-          ...inputProps.style,
+          ...callerStyle,
+          minHeight: '44px',
         }}
       />
 

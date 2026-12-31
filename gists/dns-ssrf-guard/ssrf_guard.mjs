@@ -1,11 +1,8 @@
 #!/usr/bin/env node
-// CWE-918 SSRF pre-flight URL and IPv4/IPv6 classifier for outbound webhook and MCP clients.
+// CWE-918 SSRF pre-flight URL and IPv4/128-bit IPv6 classifier for outbound webhook and MCP clients.
 // Zero dependencies. Handles IPv4, full 128-bit IPv6 CIDRs, dotted and hex-normalized IPv4-mapped
-// IPv6 (::ffff:0:0/96), NAT64 (64:ff9b::/96), 6to4 (2002::/16), and DNS rebinding checks.
-//
-// Usage:
-//   node ssrf_guard.mjs --self-test
-//   node ssrf_guard.mjs https://mcp.example.com/mcp
+// IPv6 (::ffff:0:0/96), NAT64 (64:ff9b::/96 and 64:ff9b:1::/48), Teredo (2001::/32), 6to4 (2002::/16),
+// and multi-record DNS rebinding checks.
 
 import assert from 'node:assert/strict';
 import dns from 'node:dns/promises';
@@ -37,6 +34,7 @@ function isPrivateOrReservedIpv4Int(n) {
     inCidr4(u, '172.16.0.0', 12) ||
     inCidr4(u, '192.0.0.0', 24) ||
     inCidr4(u, '192.0.2.0', 24) ||
+    inCidr4(u, '192.88.99.0', 24) ||
     inCidr4(u, '192.168.0.0', 16) ||
     inCidr4(u, '198.18.0.0', 15) ||
     inCidr4(u, '198.51.100.0', 24) ||
@@ -96,25 +94,23 @@ export function isPrivateOrReservedIp(ip) {
   if (family === 6) {
     const addr = ipv6ToBigInt(ip);
     if (addr === 0n || addr === 1n) return true;
-    // IPv4-mapped IPv6 (::ffff:0:0/96) - works for both dotted and hex-normalized forms
     if ((addr >> 32n) === 0xffffn) {
       return isPrivateOrReservedIpv4Int(Number(addr & 0xffffffffn) >>> 0);
     }
-    // IPv4-compatible IPv6 (::/96)
     if ((addr >> 32n) === 0n) {
       return isPrivateOrReservedIpv4Int(Number(addr & 0xffffffffn) >>> 0);
     }
-    // NAT64 well-known prefix (64:ff9b::/96)
     if (inCidr6(addr, '64:ff9b::', 96)) {
       return isPrivateOrReservedIpv4Int(Number(addr & 0xffffffffn) >>> 0);
     }
-    // 6to4 (2002::/16) embeds IPv4 in bits 16..47
     if (inCidr6(addr, '2002::', 16)) {
       const embeddedV4 = Number((addr >> 80n) & 0xffffffffn) >>> 0;
       return isPrivateOrReservedIpv4Int(embeddedV4);
     }
     return (
       inCidr6(addr, '100::', 64) ||
+      inCidr6(addr, '64:ff9b:1::', 48) ||
+      inCidr6(addr, '2001::', 32) ||
       inCidr6(addr, '2001:2::', 48) ||
       inCidr6(addr, '2001:db8::', 32) ||
       inCidr6(addr, 'fc00::', 7) ||
@@ -169,6 +165,10 @@ async function runSelfTest() {
   assert.equal(isPrivateOrReservedIp('::ffff:a9fe:a9fe'), true);
   assert.equal(isPrivateOrReservedIp('64:ff9b::10.0.0.1'), true);
   assert.equal(isPrivateOrReservedIp('2002:7f00:0001::'), true);
+  assert.equal(isPrivateOrReservedIp('64:ff9b:1::10.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('2001:0000:4136:e378:8000:63bf:3fff:fdd2'), true);
+  assert.equal(isPrivateOrReservedIp('192.88.99.1'), true);
+  assert.equal(isPrivateOrReservedIp('198.19.0.1'), true);
   assert.equal(isPrivateOrReservedIp('93.184.216.34'), false);
   assert.equal(isPrivateOrReservedIp('::ffff:93.184.216.34'), false);
   assert.equal(isPrivateOrReservedIp('::ffff:5db8:d822'), false);
@@ -189,7 +189,7 @@ async function runSelfTest() {
     { address: '93.184.216.34', family: 4 },
   ]);
   assert.deepEqual(okDns.resolvedAddresses, ['93.184.216.34']);
-  console.log('ssrf_guard self-test passed (25 assertions)');
+  console.log('ssrf_guard self-test passed (30 assertions)');
 }
 
 const isDirectRun =

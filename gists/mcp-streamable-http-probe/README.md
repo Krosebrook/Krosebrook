@@ -4,15 +4,15 @@ Zero-dependency Node 22+ health and handshake probe for Streamable HTTP Model Co
 
 ## What it verifies
 
-1. **Optional `/health` probe (`--health <url>`):** Confirms HTTP `200` liveness before attempting JSON-RPC calls.
-2. **Optional unauthenticated rejection (`--require-auth-rejection`):** Confirms unauthenticated `POST` requests return `401` or `403` before sending bearer credentials.
-3. **Streamable HTTP lifecycle:** Executes `initialize`, propagates any `mcp-session-id` response header, sends `notifications/initialized`, and queries `tools/list`.
-4. **Dual content-type parsing:** Parses both `application/json` responses and `text/event-stream` (`data:`) SSE frames.
+1. Optional `/health` probe (`--health <url>`) confirms a successful HTTP `2xx` liveness response before attempting JSON-RPC calls.
+2. Optional unauthenticated rejection (`--require-auth-rejection`) confirms unauthenticated `POST` requests return `401` or `403` before sending bearer credentials.
+3. Executes `initialize`, sets `MCP-Protocol-Version` and any `mcp-session-id` header on subsequent calls, sends `notifications/initialized`, and queries `tools/list`.
+4. Parses both `application/json` responses and incremental `text/event-stream` (`data:`) SSE streams, matching the expected JSON-RPC response ID and cancelling open streams immediately on receipt.
 
 ## Usage
 
 ```bash
-# Run built-in local mock server test suite (JSON + SSE + 401 gate)
+# Run built-in local mock server test suite (JSON + keep-alive SSE + 401 gate)
 node gists/mcp-streamable-http-probe/mcp_probe.mjs --self-test
 
 # Probe a live Streamable HTTP MCP endpoint

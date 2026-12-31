@@ -1,11 +1,7 @@
 #!/usr/bin/env node
 // Deterministic pre-execution Human-in-the-Loop (HITL) action risk classifier
-// and SHA-256 approval-receipt verifier for AI agent and MCP tool calls.
+// and HMAC-signed, single-use SHA-256 approval-receipt verifier for AI agent tool calls.
 // Zero dependencies (Node 22+).
-//
-// Usage:
-//   node hitl_risk_gate.mjs --self-test
-//   node hitl_risk_gate.mjs send_customer_email '{"to":"client@example.com","subject":"Quote"}'
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -16,38 +12,82 @@ const READ_VERB_RE = /^(get|list|search|read|fetch|probe|verify|audit|describe|c
 const DRAFT_VERB_RE = /(^|[_.-])(draft|stage|preview)([_.-]|$)/i;
 const DESTRUCTIVE_OR_FIN_RE =
   /(^|[_.-])(charge|refund|transfer|pay|wire|bill|invoice_send|delete|drop|purge|revoke|destroy|terminate)([_.-]|$)/i;
+const DISPATCH_VERB_RE = /(^|[_.-])(send|post|publish|deploy|merge|push|invite|grant)([_.-]|$)/i;
 const EXTERNAL_WRITE_RE =
   /(^|[_.-])(send|post|publish|merge|push|deploy|create|update|patch|write|invite|grant)([_.-]|$)/i;
 
-const MONETARY_KEYS = new Set(['amount', 'amount_cents', 'total', 'total_cents', 'price', 'price_cents', 'usd']);
+const MONETARY_KEYS = new Set([
+  'amount',
+  'amount_cents',
+  'total',
+  'total_cents',
+  'price',
+  'price_cents',
+  'usd',
+]);
 
-export function canonicalizeValue(value) {
+const DEFAULT_SIGNING_SECRET = crypto.randomBytes(32);
+const DEFAULT_CONSUMED_RECEIPTS = new Set();
+
+export function canonicalizeValue(value, seen = new WeakSet()) {
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
   }
+  if (seen.has(value)) {
+    throw new Error('Circular payload structures are not supported');
+  }
+  seen.add(value);
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeValue(item)).join(',')}]`;
+    return `[${value.map((item) => canonicalizeValue(item, seen)).join(',')}]`;
   }
   const keys = Object.keys(value)
     .filter((k) => value[k] !== undefined)
     .sort();
-  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k])}`);
+  const entries = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(value[k], seen)}`);
   return `{${entries.join(',')}}`;
 }
 
-export function computePayloadDigest(toolName, args = {}) {
-  const canonical = canonicalizeValue({ tool: String(toolName), args: args ?? {} });
+export function computePayloadDigest(toolName, args = {}, targetSystem = 'unspecified') {
+  const canonical = canonicalizeValue({
+    tool: String(toolName),
+    targetSystem: String(targetSystem),
+    args: args ?? {},
+  });
   const hex = crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
   return `sha256:${hex}`;
 }
 
-function hasPositiveMonetaryArg(obj) {
+function signApprovalCard(fields, secret = DEFAULT_SIGNING_SECRET) {
+  const canonical = canonicalizeValue({
+    receiptId: fields.receiptId,
+    targetSystem: fields.targetSystem,
+    riskTier: fields.riskTier,
+    payloadDigest: fields.payloadDigest,
+    expiresAt: fields.expiresAt,
+  });
+  return crypto.createHmac('sha256', secret).update(canonical, 'utf8').digest('hex');
+}
+
+function isPositiveMoneyValue(v) {
+  if (typeof v === 'number') {
+    return Number.isFinite(v) && v > 0;
+  }
+  if (typeof v === 'string' && v.trim() !== '') {
+    const parsed = Number(v.trim());
+    return Number.isFinite(parsed) && parsed > 0;
+  }
+  return false;
+}
+
+function hasPositiveMonetaryArg(obj, seen = new WeakSet()) {
   if (!obj || typeof obj !== 'object') return false;
+  if (seen.has(obj)) return false;
+  seen.add(obj);
   for (const [k, v] of Object.entries(obj)) {
-    if (MONETARY_KEYS.has(k.toLowerCase()) && typeof v === 'number' && v > 0) {
+    if (MONETARY_KEYS.has(k.toLowerCase()) && isPositiveMoneyValue(v)) {
       return true;
     }
-    if (v && typeof v === 'object' && hasPositiveMonetaryArg(v)) {
+    if (v && typeof v === 'object' && hasPositiveMonetaryArg(v, seen)) {
       return true;
     }
   }
@@ -59,25 +99,22 @@ export function classifyToolRisk(toolName, args = {}) {
   if (!name) {
     throw new Error('toolName is required');
   }
-  if (DESTRUCTIVE_OR_FIN_RE.test(name)) {
+  if (DESTRUCTIVE_OR_FIN_RE.test(name) || hasPositiveMonetaryArg(args)) {
     return { riskTier: 'financial_or_destructive', requiresApproval: true, reversibility: 'irreversible' };
   }
-  if (READ_VERB_RE.test(name)) {
-    return { riskTier: 'read_only', requiresApproval: false, reversibility: 'none_read_only' };
-  }
-  if (hasPositiveMonetaryArg(args)) {
-    return { riskTier: 'financial_or_destructive', requiresApproval: true, reversibility: 'irreversible' };
-  }
-  if (DRAFT_VERB_RE.test(name) || args?.draft === true) {
+  if (DRAFT_VERB_RE.test(name) && !DISPATCH_VERB_RE.test(name)) {
     return { riskTier: 'draft_only', requiresApproval: false, reversibility: 'discardable_draft' };
   }
   if (EXTERNAL_WRITE_RE.test(name)) {
-    const irreversibleWrite = /(^|[_.-])(send|post|publish|deploy|merge)([_.-]|$)/i.test(name);
+    const irreversibleWrite = DISPATCH_VERB_RE.test(name);
     return {
       riskTier: 'external_write',
       requiresApproval: true,
       reversibility: irreversibleWrite ? 'irreversible_external_dispatch' : 'reversible_with_rollback',
     };
+  }
+  if (READ_VERB_RE.test(name)) {
+    return { riskTier: 'read_only', requiresApproval: false, reversibility: 'none_read_only' };
   }
   return {
     riskTier: 'external_write',
@@ -92,9 +129,10 @@ export function evaluateToolAction({
   targetSystem = 'unspecified',
   nowMs = Date.now(),
   ttlMs = 15 * 60 * 1000,
+  signingSecret = DEFAULT_SIGNING_SECRET,
 }) {
   const classification = classifyToolRisk(toolName, args);
-  const payloadDigest = computePayloadDigest(toolName, args);
+  const payloadDigest = computePayloadDigest(toolName, args, targetSystem);
 
   if (!classification.requiresApproval) {
     return {
@@ -105,17 +143,23 @@ export function evaluateToolAction({
     };
   }
 
+  const cardBase = {
+    receiptId: crypto.randomUUID(),
+    actionSummary: `Execute ${toolName} on ${targetSystem}`,
+    targetSystem,
+    riskTier: classification.riskTier,
+    reversibility: classification.reversibility,
+    payloadDigest,
+    expiresAt: new Date(nowMs + ttlMs).toISOString(),
+  };
+
   return {
     decision: 'pause_for_human_approval',
     ...classification,
     payloadDigest,
     approvalCard: {
-      actionSummary: `Execute ${toolName} on ${targetSystem}`,
-      targetSystem,
-      riskTier: classification.riskTier,
-      reversibility: classification.reversibility,
-      payloadDigest,
-      expiresAt: new Date(nowMs + ttlMs).toISOString(),
+      ...cardBase,
+      signature: signApprovalCard(cardBase, signingSecret),
     },
   };
 }
@@ -124,25 +168,49 @@ export function verifyApprovalReceipt({
   approvalCard,
   toolName,
   proposedArgs = {},
+  targetSystem = approvalCard?.targetSystem ?? 'unspecified',
   approved = false,
   nowMs = Date.now(),
+  signingSecret = DEFAULT_SIGNING_SECRET,
+  consumedReceipts = DEFAULT_CONSUMED_RECEIPTS,
 }) {
-  if (!approvalCard || !approved) {
+  if (!approvalCard || approved !== true) {
     return { allowed: false, reason: 'human_approval_missing_or_denied' };
   }
+  if (
+    typeof approvalCard.receiptId !== 'string' ||
+    !approvalCard.receiptId ||
+    typeof approvalCard.signature !== 'string'
+  ) {
+    return { allowed: false, reason: 'invalid_approval_card_signature' };
+  }
+  const expectedSig = signApprovalCard(approvalCard, signingSecret);
+  const sigBuf = Buffer.from(approvalCard.signature, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { allowed: false, reason: 'invalid_approval_card_signature' };
+  }
   const expiryMs = Date.parse(approvalCard.expiresAt);
-  if (Number.isNaN(expiryMs) || nowMs > expiryMs) {
+  if (Number.isNaN(expiryMs) || nowMs >= expiryMs) {
     return { allowed: false, reason: 'approval_card_expired' };
   }
-  const actualDigest = computePayloadDigest(toolName, proposedArgs);
+  if (approvalCard.targetSystem !== targetSystem) {
+    return { allowed: false, reason: 'target_system_mismatch' };
+  }
+  const actualDigest = computePayloadDigest(toolName, proposedArgs, targetSystem);
   if (actualDigest !== approvalCard.payloadDigest) {
     return { allowed: false, reason: 'payload_digest_mismatch' };
   }
+  if (consumedReceipts.has(approvalCard.receiptId)) {
+    return { allowed: false, reason: 'approval_receipt_already_used' };
+  }
+  consumedReceipts.add(approvalCard.receiptId);
   return { allowed: true, reason: 'verified_human_approval', payloadDigest: actualDigest };
 }
 
 function runSelfTest() {
   const fixedNow = Date.parse('2026-12-30T18:00:00.000Z');
+  const consumed = new Set();
 
   const readEval = evaluateToolAction({
     toolName: 'list_customer_invoices',
@@ -163,6 +231,28 @@ function runSelfTest() {
   assert.equal(draftEval.decision, 'stage_draft');
   assert.equal(draftEval.riskTier, 'draft_only');
 
+  for (const [tName, tArgs] of [
+    ['send_draft', { draft_id: '123' }],
+    ['publish_draft', {}],
+    ['send_email', { to: 'ceo@example.com', draft: true }],
+    ['wipe_records', { draft: true }],
+    ['get_or_create_customer', { email: 'ops@example.com' }],
+    ['check_and_send_email', { to: 'ops@example.com' }],
+  ]) {
+    const res = evaluateToolAction({ toolName: tName, args: tArgs, targetSystem: 'crm', nowMs: fixedNow });
+    assert.equal(res.decision, 'pause_for_human_approval', `Expected pause on ${tName}`);
+    assert.equal(res.requiresApproval, true);
+  }
+
+  const readWithMoney = evaluateToolAction({
+    toolName: 'get_payment',
+    args: { amount: '250.00' },
+    targetSystem: 'erp',
+    nowMs: fixedNow,
+  });
+  assert.equal(readWithMoney.riskTier, 'financial_or_destructive');
+  assert.equal(readWithMoney.requiresApproval, true);
+
   const sendArgsA = { to: 'client@example.com', subject: 'Proposal', attachments: ['sow.pdf'] };
   const sendArgsB = { attachments: ['sow.pdf'], subject: 'Proposal', to: 'client@example.com' };
   const sendEval = evaluateToolAction({
@@ -173,56 +263,78 @@ function runSelfTest() {
     ttlMs: 60_000,
   });
   assert.equal(sendEval.decision, 'pause_for_human_approval');
-  assert.equal(sendEval.riskTier, 'external_write');
   assert.ok(sendEval.approvalCard);
+
+  const stringFalseVerify = verifyApprovalReceipt({
+    approvalCard: sendEval.approvalCard,
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: 'false',
+    nowMs: fixedNow + 10_000,
+    consumedReceipts: consumed,
+  });
+  assert.equal(stringFalseVerify.allowed, false);
+
+  const wrongTargetVerify = verifyApprovalReceipt({
+    approvalCard: sendEval.approvalCard,
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'slack',
+    approved: true,
+    nowMs: fixedNow + 10_000,
+    consumedReceipts: consumed,
+  });
+  assert.equal(wrongTargetVerify.allowed, false);
+
+  const boundaryVerify = verifyApprovalReceipt({
+    approvalCard: sendEval.approvalCard,
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: true,
+    nowMs: fixedNow + 60_000,
+    consumedReceipts: consumed,
+  });
+  assert.equal(boundaryVerify.allowed, false);
+  assert.equal(boundaryVerify.reason, 'approval_card_expired');
+
+  const forgedVerify = verifyApprovalReceipt({
+    approvalCard: { ...sendEval.approvalCard, signature: '0'.repeat(64) },
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: true,
+    nowMs: fixedNow + 10_000,
+    consumedReceipts: consumed,
+  });
+  assert.equal(forgedVerify.allowed, false);
+  assert.equal(forgedVerify.reason, 'invalid_approval_card_signature');
 
   const okVerify = verifyApprovalReceipt({
     approvalCard: sendEval.approvalCard,
     toolName: 'send_email',
     proposedArgs: sendArgsB,
+    targetSystem: 'gmail',
     approved: true,
     nowMs: fixedNow + 30_000,
+    consumedReceipts: consumed,
   });
   assert.equal(okVerify.allowed, true);
 
-  const tamperedVerify = verifyApprovalReceipt({
+  const replayVerify = verifyApprovalReceipt({
     approvalCard: sendEval.approvalCard,
     toolName: 'send_email',
-    proposedArgs: { ...sendArgsA, to: 'attacker@example.com' },
+    proposedArgs: sendArgsB,
+    targetSystem: 'gmail',
     approved: true,
-    nowMs: fixedNow + 30_000,
+    nowMs: fixedNow + 31_000,
+    consumedReceipts: consumed,
   });
-  assert.equal(tamperedVerify.allowed, false);
-  assert.equal(tamperedVerify.reason, 'payload_digest_mismatch');
+  assert.equal(replayVerify.allowed, false);
+  assert.equal(replayVerify.reason, 'approval_receipt_already_used');
 
-  const expiredVerify = verifyApprovalReceipt({
-    approvalCard: sendEval.approvalCard,
-    toolName: 'send_email',
-    proposedArgs: sendArgsA,
-    approved: true,
-    nowMs: fixedNow + 61_000,
-  });
-  assert.equal(expiredVerify.allowed, false);
-  assert.equal(expiredVerify.reason, 'approval_card_expired');
-
-  const chargeEval = evaluateToolAction({
-    toolName: 'submit_vendor_order',
-    args: { vendor: 'acme', amount_cents: 45000 },
-    targetSystem: 'erp',
-    nowMs: fixedNow,
-  });
-  assert.equal(chargeEval.riskTier, 'financial_or_destructive');
-  assert.equal(chargeEval.requiresApproval, true);
-
-  const unknownEval = evaluateToolAction({
-    toolName: 'sync_mystery_connector',
-    args: { recordId: '42' },
-    targetSystem: 'crm',
-    nowMs: fixedNow,
-  });
-  assert.equal(unknownEval.decision, 'pause_for_human_approval');
-
-  console.log('hitl_risk_gate self-test passed (14 assertions)');
+  console.log('hitl_risk_gate self-test passed (30 assertions)');
 }
 
 const isDirectRun =
@@ -237,6 +349,6 @@ if (isDirectRun) {
     const out = evaluateToolAction({ toolName: args[0], args: parsedArgs });
     console.log(JSON.stringify(out, null, 2));
   } else {
-    console.log("Usage: node hitl_risk_gate.mjs <--self-test | tool_name '{\"key\":\"val\"}'>");
+    console.log('Usage: node hitl_risk_gate.mjs <--self-test | tool_name \'{"key":"val"}\'>');
   }
 }

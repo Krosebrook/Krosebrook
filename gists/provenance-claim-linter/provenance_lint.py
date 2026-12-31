@@ -35,20 +35,35 @@ QUANT_CLAIM_RE = re.compile(
 REQUIRED_FOOTER_TOKENS = ("CLAIMS", "COUNTEREXAMPLE", "CONTRADICTIONS")
 
 
+def has_labeled_footer_token(lines: list[str], token: str) -> bool:
+    heading_re = re.compile(rf"^\s*#{{1,6}}\s+.*\b{token}\b", re.IGNORECASE)
+    label_re = re.compile(
+        rf"^\s*(?:(?:[-*+]|\d+\.)\s+)?\*{{0,2}}{token}\*{{0,2}}\s*[:\-]",
+        re.IGNORECASE,
+    )
+    return any(heading_re.match(line) or label_re.match(line) for line in lines)
+
+
 def lint_markdown_text(
     text: str,
     label: str = "<memory>",
     require_footer: bool = False,
 ) -> list[str]:
     findings: list[str] = []
-    in_fence = False
+    fence_marker: str | None = None
     non_fence_lines: list[str] = []
 
     for idx, line in enumerate(text.splitlines(), start=1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        fmatch = FENCE_RE.match(line)
+        if fmatch:
+            tok = fmatch.group(1)
+            if fence_marker is None:
+                fence_marker = tok
+                continue
+            if tok[0] == fence_marker[0] and len(tok) >= len(fence_marker) and not line[fmatch.end():].strip():
+                fence_marker = None
+                continue
+        if fence_marker is not None:
             continue
 
         non_fence_lines.append(line)
@@ -66,8 +81,7 @@ def lint_markdown_text(
             )
 
     if require_footer:
-        joined_upper = "\n".join(non_fence_lines).upper()
-        missing = [tok for tok in REQUIRED_FOOTER_TOKENS if tok not in joined_upper]
+        missing = [tok for tok in REQUIRED_FOOTER_TOKENS if not has_labeled_footer_token(non_fence_lines, tok)]
         if missing:
             findings.append(
                 f"{label}: missing required review footer section(s): {', '.join(missing)}"
@@ -83,10 +97,11 @@ def run_self_test() -> int:
 - `[GENERATED: capacity estimate]` Caching static manifests should cut cold reads by 65%.
 - `[SOURCED: NVD]` Patched dependency resolves CVE-2026-10421 before release.
 
+````markdown
 ```bash
-# Numbers inside code blocks (100% or $500 or 25ms) are ignored
-curl -s https://example.com/metrics
+- Untagged example inside nested 3-backtick block with 100ms and $500 is ignored.
 ```
+````
 
 ## Review Footer
 - CLAIMS: 2 sourced, 1 generated estimate
@@ -95,6 +110,8 @@ curl -s https://example.com/metrics
 """
 
     dirty_md = """# Draft Audit
+
+This prose paragraph mentions claims, counterexample, and contradictions casually without labeled sections.
 
 - Edge worker latency dropped to 14ms after the patch.
 - Annual cloud spend will fall by $2,400 across staging environments.
@@ -110,7 +127,7 @@ curl -s https://example.com/metrics
         p.write_text(clean_md, encoding="utf-8")
         assert lint_markdown_text(p.read_text(encoding="utf-8"), str(p), require_footer=True) == []
 
-    print("provenance_lint self-test passed (clean=0 findings, dirty=4 findings)")
+    print("provenance_lint self-test passed (clean+nested-fence=0 findings, dirty=4 findings)")
     return 0
 
 
