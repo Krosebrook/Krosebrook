@@ -14,22 +14,36 @@ import sys
 import tempfile
 from pathlib import Path
 
-USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^#\s]+)", re.MULTILINE)
+USES_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?uses:[ \t]*([^#\s]+)", re.MULTILINE)
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
-PERMISSIONS_RE = re.compile(r"^permissions\s*:", re.MULTILINE)
+PERMISSIONS_RE = re.compile(r"^permissions[ \t]*:", re.MULTILINE)
 WRITE_ALL_RE = re.compile(
-    r"^\s*permissions\s*:\s*(?:write-all(?![\w-])|['\"]write-all['\"])\s*(?:#.*)?$",
+    r"^[ \t]*permissions[ \t]*:[ \t]*(?:write-all(?![\w-])|['\"]write-all['\"])[ \t]*(?:#.*)?$",
     re.MULTILINE | re.IGNORECASE,
 )
-BLOCK_SCALAR_OPEN_RE = re.compile(r"^(\s*)(?:-\s*)?[A-Za-z0-9_-]+\s*:\s*[|>][0-9+-]*\s*(?:#.*)?$")
+BLOCK_SCALAR_OPEN_RE = re.compile(
+    r"^([ \t]*)(?:-[ \t]*)?([A-Za-z0-9_-]+)[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$"
+)
 
 
-def strip_comments_and_block_scalars(text: str) -> str:
+def strip_comments_and_block_scalars(text: str) -> tuple[str, list[tuple[int, str]]]:
+    """Strip full-line comments and non-permissions block scalars while capturing folded permissions."""
     out_lines: list[str] = []
     block_indent: int | None = None
+    block_key: str | None = None
+    block_start_line: int = 0
+    block_values: list[str] = []
+    folded_permissions: list[tuple[int, str]] = []
 
-    for line in text.splitlines():
-        stripped = line.lstrip()
+    def flush_permissions_block() -> None:
+        nonlocal block_key, block_values
+        if block_key and block_key.lower() == "permissions" and block_values:
+            folded_permissions.append((block_start_line, " ".join(block_values).strip()))
+        block_key = None
+        block_values = []
+
+    for idx, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip(" \t")
         if not stripped or stripped.startswith("#"):
             out_lines.append("")
             continue
@@ -37,29 +51,40 @@ def strip_comments_and_block_scalars(text: str) -> str:
         indent = len(line) - len(stripped)
         if block_indent is not None:
             if indent > block_indent:
+                if block_key and block_key.lower() == "permissions":
+                    block_values.append(stripped.strip())
                 out_lines.append("")
                 continue
+            flush_permissions_block()
             block_indent = None
 
         bmatch = BLOCK_SCALAR_OPEN_RE.match(line)
         if bmatch:
             block_indent = len(bmatch.group(1))
+            block_key = bmatch.group(2)
+            block_start_line = idx
+            block_values = []
             out_lines.append(line)
             continue
 
         out_lines.append(line)
 
-    return "\n".join(out_lines)
+    flush_permissions_block()
+    return "\n".join(out_lines), folded_permissions
 
 
 def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
     findings: list[str] = []
-    cleaned = strip_comments_and_block_scalars(text)
+    cleaned, folded_permissions = strip_comments_and_block_scalars(text)
     if not PERMISSIONS_RE.search(cleaned):
         findings.append(f"{label}: missing top-level 'permissions:' block")
     for match in WRITE_ALL_RE.finditer(cleaned):
         line = cleaned.count("\n", 0, match.start()) + 1
         findings.append(f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited")
+    for line_no, val in folded_permissions:
+        norm = val.strip().strip("\"'").lower()
+        if norm == "write-all":
+            findings.append(f"{label}:L{line_no}: overly broad 'permissions: write-all' is prohibited")
     for match in USES_RE.finditer(cleaned):
         ref = match.group(1).strip("\"'")
         if ref.startswith("./") or ref.startswith("docker://"):
@@ -105,9 +130,10 @@ def run_self_test() -> int:
         "  test:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
+        "      # preceding comment must preserve line 9 on uses\n"
         "      - uses: actions/checkout@v4\n"
     )
-    for raw_val in ("write-all", '"write-all"', "'write-all'"):
+    for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all"):
         wf = (
             "name: ci\n"
             "on: [push]\n"
@@ -124,11 +150,12 @@ def run_self_test() -> int:
     assert audit_workflow_text(clean_yml, "clean.yml") == []
     dirty_hits = audit_workflow_text(dirty_yml, "dirty.yml")
     assert len(dirty_hits) == 2, f"Expected 2 findings, got {dirty_hits}"
+    assert any(":L9:" in h for h in dirty_hits), f"Expected exact L9 line location, got {dirty_hits}"
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean+block-scalar=0, dirty=2, quoted/unquoted write-all=3)")
+    print("pin_audit self-test passed (clean+block-scalar=0, dirty=2 with exact line, write-all=4 forms)")
     return 0
 
 

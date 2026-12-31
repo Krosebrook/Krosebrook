@@ -10,7 +10,7 @@ Copy into `.claude/HANDOFF.md` (or `.agent/HANDOFF.md`) at context compaction bo
 - Base branch / upstream target: `origin/main`
 - Working tree clean (`git status --short` empty): `<yes|no>`
 - Runtime versions verified: `<Node v22.x / Python 3.12.x>`
-- Latest passing test or CI command: `<command>` (exit `<0|nonzero>`)
+- Latest passing test or CI command: `<command>` (exit `0`)
 - CI check run URL (if pushed): `<actions-run-url>`
 
 ## 2. Completed checkpoints in this session

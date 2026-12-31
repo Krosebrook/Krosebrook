@@ -9,7 +9,14 @@
 set -euo pipefail
 
 MODE="${1:---dry-run}"
-GIST_INDEX_JSON=""
+GIST_INDEX_FILE=""
+
+cleanup() {
+  if [[ -n "${GIST_INDEX_FILE}" && -f "${GIST_INDEX_FILE}" ]]; then
+    rm -f "${GIST_INDEX_FILE}"
+  fi
+}
+trap cleanup EXIT
 
 run_or_echo() {
   if [[ "${MODE}" == "--apply" ]]; then
@@ -22,8 +29,9 @@ run_or_echo() {
 }
 
 load_existing_gists() {
-  if [[ "${MODE}" == "--apply" && -z "${GIST_INDEX_JSON}" ]]; then
-    GIST_INDEX_JSON="$(gh api '/gists?per_page=100' --paginate | python3 -c '
+  if [[ "${MODE}" == "--apply" && -z "${GIST_INDEX_FILE}" ]]; then
+    GIST_INDEX_FILE="$(mktemp)"
+    gh api '/gists?per_page=100' --paginate | python3 -c '
 import json, sys
 raw = sys.stdin.read()
 dec = json.JSONDecoder()
@@ -38,28 +46,28 @@ while idx < n:
     if isinstance(page, list):
         merged.extend(page)
 print(json.dumps(merged))
-')"
+' > "${GIST_INDEX_FILE}"
   fi
 }
 
 find_gist_id_for_pack() {
   local pack_slug="$1"
   local target_file="$2"
-  if [[ "${MODE}" != "--apply" || -z "${GIST_INDEX_JSON}" ]]; then
+  if [[ "${MODE}" != "--apply" || -z "${GIST_INDEX_FILE}" ]]; then
     return 0
   fi
-  GIST_INDEX_JSON="${GIST_INDEX_JSON}" python3 -c '
-import json, os, sys
+  python3 -c '
+import json, sys
 from pathlib import Path
 
-slug, target = sys.argv[1], sys.argv[2]
+slug, target, index_path = sys.argv[1], sys.argv[2], sys.argv[3]
 manifest = json.loads(Path("gists/MANIFEST.json").read_text(encoding="utf-8"))
 for pack in manifest.get("publishable_gist_packs", []):
     if pack.get("slug") == slug and pack.get("gist_id"):
         print(pack["gist_id"])
         sys.exit(0)
 
-items = json.loads(os.environ.get("GIST_INDEX_JSON", "[]"))
+items = json.loads(Path(index_path).read_text(encoding="utf-8"))
 matches = []
 for gist in items:
     if not gist.get("public", False):
@@ -74,7 +82,7 @@ if len(matches) > 1:
     sys.exit(1)
 if len(matches) == 1:
     print(matches[0])
-' "${pack_slug}" "${target_file}"
+' "${pack_slug}" "${target_file}" "${GIST_INDEX_FILE}"
 }
 
 sync_pack() {
@@ -155,7 +163,7 @@ sync_pack "supabase-rls-policy-audit" "rls_audit.py" \
   gists/supabase-rls-policy-audit/README.md
 
 sync_pack "hitl-action-risk-gate" "hitl_risk_gate.mjs" \
-  "hitl-action-risk-gate: Deterministic pre-execution AI tool risk classifier with signed single-use approval cards and SHA-256 payload digests" \
+  "hitl-action-risk-gate: Deterministic pre-execution AI tool risk classifier with signed approval cards and SHA-256 payload digests" \
   gists/hitl-action-risk-gate/hitl_risk_gate.mjs \
   gists/hitl-action-risk-gate/README.md
 
