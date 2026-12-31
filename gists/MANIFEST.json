@@ -5,47 +5,64 @@
     {
       "id": "a619586ccf335b5283df3059aae6d724",
       "url": "https://gist.github.com/Krosebrook/a619586ccf335b5283df3059aae6d724",
-      "files": ["README.md", "section-parser.js", "section-parser.test.js"],
+      "files": [
+        "README.md",
+        "section-parser.js",
+        "section-parser.test.js"
+      ],
       "status": "active_verified"
     },
     {
       "id": "5d2c0ceb9aa8f1df149217e14030414c",
       "url": "https://gist.github.com/Krosebrook/5d2c0ceb9aa8f1df149217e14030414c",
-      "files": ["LiveStatCard.jsx"],
+      "files": [
+        "LiveStatCard.jsx"
+      ],
       "local_source": "gists/wcag-react-primitives/LiveStatCard.jsx",
       "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "258b94c144024361edc319af297376e0",
       "url": "https://gist.github.com/Krosebrook/258b94c144024361edc319af297376e0",
-      "files": ["LabeledInput.jsx"],
+      "files": [
+        "LabeledInput.jsx"
+      ],
       "local_source": "gists/wcag-react-primitives/LabeledInput.jsx",
       "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "f891b2bbee3dd16da8118c9618a73de9",
       "url": "https://gist.github.com/Krosebrook/f891b2bbee3dd16da8118c9618a73de9",
-      "files": ["AccessibleCombobox.jsx"],
+      "files": [
+        "AccessibleCombobox.jsx"
+      ],
       "local_source": "gists/wcag-react-primitives/AccessibleCombobox.jsx",
       "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "2b90f93b8b0b7b5ef386df3dff7249b1",
       "url": "https://gist.github.com/Krosebrook/2b90f93b8b0b7b5ef386df3dff7249b1",
-      "files": ["AccessibleToggle.jsx"],
+      "files": [
+        "AccessibleToggle.jsx"
+      ],
       "local_source": "gists/wcag-react-primitives/AccessibleToggle.jsx",
       "status": "wcag_2_2_aa_verified"
     },
     {
       "id": "aca4a30a5f50783dbf37348aca552d95",
       "url": "https://gist.github.com/Krosebrook/aca4a30a5f50783dbf37348aca552d95",
-      "files": ["DOCKER_COMPLETE_SETUP_GUIDE.md"],
+      "files": [
+        "DOCKER_COMPLETE_SETUP_GUIDE.md"
+      ],
       "status": "active_reference"
     },
     {
       "id": "fc1e5ebee4d9cc37077887bb8bd75406",
       "url": "https://gist.github.com/Krosebrook/fc1e5ebee4d9cc37077887bb8bd75406",
-      "files": ["memory.md", "AGENT_SESSION_HANDOFF.md"],
+      "files": [
+        "memory.md",
+        "AGENT_SESSION_HANDOFF.md"
+      ],
       "local_source": "gists/agent-context-template/AGENT_SESSION_HANDOFF.md",
       "status": "upgraded_with_agent_session_handoff",
       "replacement_file": "gists/agent-context-template/AGENT_SESSION_HANDOFF.md"
@@ -54,6 +71,8 @@
   "publishable_gist_packs": [
     {
       "slug": "mcp-streamable-http-probe",
+      "gist_id": "a55323f375e36e99c381ac9b31f9ccb4",
+      "url": "https://gist.github.com/Krosebrook/a55323f375e36e99c381ac9b31f9ccb4",
       "primary_file": "mcp_probe.mjs",
       "runtime": "node22",
       "self_test": "node gists/mcp-streamable-http-probe/mcp_probe.mjs --self-test",
@@ -65,6 +84,8 @@
     },
     {
       "slug": "gha-sha-pin-audit",
+      "gist_id": "38d5b1d941ebb3b0f8b26c874b6bdf98",
+      "url": "https://gist.github.com/Krosebrook/38d5b1d941ebb3b0f8b26c874b6bdf98",
       "primary_file": "pin_audit.py",
       "runtime": "python3.12",
       "self_test": "python3 gists/gha-sha-pin-audit/pin_audit.py --self-test",
@@ -76,6 +97,8 @@
     },
     {
       "slug": "dns-ssrf-guard",
+      "gist_id": "0830ee28f6f26b7ad5e7a7ee836bb87b",
+      "url": "https://gist.github.com/Krosebrook/0830ee28f6f26b7ad5e7a7ee836bb87b",
       "primary_file": "ssrf_guard.mjs",
       "runtime": "node22",
       "self_test": "node gists/dns-ssrf-guard/ssrf_guard.mjs --self-test",
@@ -87,6 +110,8 @@
     },
     {
       "slug": "supabase-rls-policy-audit",
+      "gist_id": "bacf703c10082a592dfaec5c0b95af89",
+      "url": "https://gist.github.com/Krosebrook/bacf703c10082a592dfaec5c0b95af89",
       "primary_file": "rls_audit.py",
       "runtime": "python3.12",
       "self_test": "python3 gists/supabase-rls-policy-audit/rls_audit.py --self-test",
@@ -98,6 +123,8 @@
     },
     {
       "slug": "hitl-action-risk-gate",
+      "gist_id": "e532ae7366ca0ffa5f6c89682690f9c9",
+      "url": "https://gist.github.com/Krosebrook/e532ae7366ca0ffa5f6c89682690f9c9",
       "primary_file": "hitl_risk_gate.mjs",
       "runtime": "node22",
       "self_test": "node gists/hitl-action-risk-gate/hitl_risk_gate.mjs --self-test",
@@ -109,6 +136,8 @@
     },
     {
       "slug": "provenance-claim-linter",
+      "gist_id": "8e06766398365d26be1efa7d3dac7cc9",
+      "url": "https://gist.github.com/Krosebrook/8e06766398365d26be1efa7d3dac7cc9",
       "primary_file": "provenance_lint.py",
       "runtime": "python3.12",
       "self_test": "python3 gists/provenance-claim-linter/provenance_lint.py --self-test",
