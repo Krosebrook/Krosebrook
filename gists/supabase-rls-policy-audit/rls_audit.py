@@ -245,10 +245,12 @@ def normalize_table_key(raw_ident: str) -> tuple[str, str, bool]:
 
 
 def parse_drop_table_targets(raw_tail: str) -> list[str]:
-    cleaned = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", raw_tail.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*ONLY\s+", "", raw_tail.strip(), count=1, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", cleaned, flags=re.IGNORECASE)
     targets: list[str] = []
     for chunk in split_top_level_commas(cleaned):
-        stripped_chunk = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", chunk, flags=re.IGNORECASE).strip()
+        stripped_chunk = re.sub(r"^\s*ONLY\s+", "", chunk.strip(), count=1, flags=re.IGNORECASE)
+        stripped_chunk = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", stripped_chunk, flags=re.IGNORECASE).strip()
         m = QUAL_IDENT_ITEM_RE.match(stripped_chunk)
         if m:
             targets.append(m.group(1))
@@ -488,6 +490,10 @@ def run_self_test() -> int:
         "CREATE TABLE public.toggled (id uuid PRIMARY KEY);\n"
         "ALTER TABLE public.toggled ENABLE ROW LEVEL SECURITY;\n"
         "ALTER TABLE public.toggled DISABLE ROW LEVEL SECURITY;\n"
+        "CREATE TABLE public.recreated_only (id uuid PRIMARY KEY);\n"
+        "ALTER TABLE public.recreated_only ENABLE ROW LEVEL SECURITY;\n"
+        "DROP TABLE ONLY public.recreated_only;\n"
+        "CREATE TABLE public.recreated_only (id uuid PRIMARY KEY);\n"
         "CREATE POLICY notes_update_own ON public.notes FOR UPDATE USING (note <> 'WITH CHECK (false)');\n"
         "CREATE POLICY notes_insert_nested ON public.notes FOR INSERT TO authenticated WITH CHECK ((true));\n"
         "CREATE POLICY notes_insert_multi_role ON public.notes FOR INSERT TO service_role, authenticated WITH CHECK (true);\n"
@@ -497,7 +503,8 @@ def run_self_test() -> int:
 
     assert audit_sql_files([("clean.sql", clean_sql)]) == []
     vuln_hits = audit_sql_files([("vuln.sql", vulnerable_sql)])
-    assert len(vuln_hits) == 10, f"Expected 10 findings, got {len(vuln_hits)}: {vuln_hits}"
+    assert len(vuln_hits) == 11, f"Expected 11 findings, got {len(vuln_hits)}: {vuln_hits}"
+    assert any("public.recreated_only" in h for h in vuln_hits)
     assert any("audit_ledger" in h for h in vuln_hits)
     assert any("export_snapshot" in h for h in vuln_hits)
     assert any('public."Notes"' in h for h in vuln_hits)
@@ -514,7 +521,7 @@ def run_self_test() -> int:
         p.write_bytes(b"\xef\xbb\xbf" + clean_sql.encode("utf-8"))
         assert audit_path(Path(tmp)) == []
 
-    print("rls_audit self-test passed (clean=0 findings, vulnerable=10 findings)")
+    print("rls_audit self-test passed (clean=0 findings, vulnerable=11 findings)")
     return 0
 
 

@@ -14,12 +14,17 @@ import sys
 import tempfile
 from pathlib import Path
 
+YAML_NODE_PROPS_RE = r"(?:(?:&[^\s#,}\]]+|![^\s#,}\]]+)[ \t]+)*"
 USES_SAME_LINE_RE = re.compile(
-    r"^[ \t]*(?:-[ \t]*)?uses[ \t]*:[ \t]*([^#\r\n\s]+)",
+    rf"^[ \t]*(?:-[ \t]*)?uses[ \t]*:[ \t]*{YAML_NODE_PROPS_RE}([^#\r\n\s,}}\]]+)",
     re.MULTILINE,
 )
+USES_FLOW_RE = re.compile(
+    rf"[{{,][ \t]*(?:uses|['\"]uses['\"])[ \t]*:[ \t]*{YAML_NODE_PROPS_RE}(['\"]?[^#\r\n\s,}}\]]+['\"]?)",
+)
+RUN_LINE_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?run[ \t]*:")
 USES_NEXT_LINE_RE = re.compile(
-    r"^([ \t]*)(-[ \t]*)?uses[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(['\"]?(?:docker://[^\s#]+|[^\s#:]+)['\"]?)[ \t]*(?:#[^\n]*)?$",
+    rf"^([ \t]*)(-[ \t]*)?uses[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+){YAML_NODE_PROPS_RE}(['\"]?(?:docker://[^\s#]+|[^\s#:]+)['\"]?)[ \t]*(?:#[^\n]*)?$",
     re.MULTILINE,
 )
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
@@ -132,6 +137,12 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
         line = cleaned.count("\n", 0, match.start()) + 1
         _check_action_ref(match.group(1), line, label, numbered_findings)
 
+    for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
+        if RUN_LINE_RE.match(raw_line):
+            continue
+        for match in USES_FLOW_RE.finditer(raw_line):
+            _check_action_ref(match.group(1), line_no, label, numbered_findings)
+
     for match in USES_NEXT_LINE_RE.finditer(cleaned):
         key_indent = len(match.group(1)) + len(match.group(2) or "")
         val_indent = len(match.group(3))
@@ -167,7 +178,8 @@ def run_self_test() -> int:
         "    steps:\n"
         "      - uses: ./local-action\n"
         "      - uses:\n"
-        "          actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        "          &pinned_checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        "      - {uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020}\n"
         "      - run: |\n"
         "          echo 'permissions: write-all inside block scalar must not trigger'\n"
     )
@@ -195,7 +207,8 @@ def run_self_test() -> int:
         "          echo 'step starts with list-item run block'\n"
         "        uses: actions/checkout@v4\n"
         "      - uses:\n"
-        "          actions/setup-node@v4\n"
+        "          &unpinned_node actions/setup-node@v4\n"
+        "      - {name: flow, uses: actions/cache@v4}\n"
     )
     for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all", "\n  write-all"):
         wf = (
@@ -217,15 +230,29 @@ def run_self_test() -> int:
     assert any(":L9:" in h for h in dirty_hits), f"Expected exact L9 line location, got {dirty_hits}"
 
     sibling_hits = audit_workflow_text(step_sibling_after_run_yml, "sibling.yml")
-    assert len(sibling_hits) == 2, f"Expected 2 unpinned findings (post-run sibling + next-line uses), got {sibling_hits}"
+    assert len(sibling_hits) == 3, f"Expected 3 unpinned findings (post-run sibling + anchored next-line + flow), got {sibling_hits}"
     assert any(":L11:" in h and "actions/checkout@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
     assert any(":L12:" in h and "actions/setup-node@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
+    assert any(":L14:" in h and "actions/cache@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
+
+    flow_inline_yml = (
+        "name: ci\n"
+        "on: [push]\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: [{uses: actions/foo@v4}]\n"
+    )
+    flow_hits = audit_workflow_text(flow_inline_yml, "flow.yml")
+    assert len(flow_hits) == 1 and ":L8:" in flow_hits[0] and "actions/foo@v4" in flow_hits[0], f"Unexpected: {flow_hits}"
 
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+multiline=2, write-all=5 forms)")
+    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+anchored+flow=4, write-all=5 forms)")
     return 0
 
 

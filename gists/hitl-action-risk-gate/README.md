@@ -24,7 +24,11 @@ node gists/hitl-action-risk-gate/hitl_risk_gate.mjs send_invoice '{"customer":"N
 ```javascript
 import { evaluateToolAction, verifyApprovalReceipt } from './hitl_risk_gate.mjs';
 
-const signingSecret = Buffer.from(process.env.HITL_SIGNING_SECRET || 'replace-with-32-byte-secret-key!', 'utf8');
+const configuredSecret = process.env.HITL_SIGNING_SECRET;
+if (!configuredSecret || Buffer.byteLength(configuredSecret, 'utf8') < 16) {
+  throw new Error('HITL_SIGNING_SECRET must be at least 16 bytes');
+}
+const signingSecret = Buffer.from(configuredSecret, 'utf8');
 
 const gate = evaluateToolAction({
   toolName: 'send_email',
