@@ -96,7 +96,8 @@ def split_sql_statements(sql: str) -> list[str]:
         if dollar_delim is not None:
             if sql.startswith(dollar_delim, i):
                 buf.append(dollar_delim)
-                i += len(dollar_delim)\n                dollar_delim = None
+                i += len(dollar_delim)
+                dollar_delim = None
                 continue
             buf.append(ch)
             i += 1
