@@ -21,9 +21,13 @@ Not sure where to start? Pick the lane that matches what you need today.
 | Using AI in everyday life or work (no coding) | Open the ad-free [AI Without the Hype Guide](https://gemini.google.com/notebook/3cc35c4b-d3b7-4bd8-85ff-30208360b491) or the [7-Day Claude Duet Quick-Start](https://krosebrook.github.io/duet.html). |
 | A developer or engineer | Jump to the [open-source catalog](#open-source-catalog) or [under the hood](#under-the-hood-for-developers) below. |
 
+## Play a game
+
+[**Play 15 browser games**](https://krosebrook.github.io/games/). Pick one and it starts in your browser, with nothing to install.
+
 ## Is this safe and up to date?
 
-- Open and readable: every public project here is MIT licensed, so anyone can read the instructions and code before using them.
+- Open and readable: every public project here is MIT licensed (the games are free to play but keep their own license), so anyone can read the instructions and code before using them.
 - You stay in charge: none of these tools send emails or spend money on their own. Anything sensitive pauses for your explicit approval.
 - Maintained in December 2026: automated tests check every repository on each update so links and scripts stay working.
 
