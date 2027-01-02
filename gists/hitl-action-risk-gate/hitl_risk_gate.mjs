@@ -26,17 +26,17 @@ const MONETARY_KEYS = new Set([
   'usd',
 ]);
 
-function normalizeSigningSecret(secret) {
-  if (secret === undefined || secret === null) {
-    throw new Error('HITL_SIGNING_SECRET must be at least 16 bytes when configured');
+export function normalizeSigningSecret(secret) {
+  let buf;
+  if (Buffer.isBuffer(secret) || secret instanceof Uint8Array) {
+    buf = Buffer.from(secret);
+  } else if (typeof secret === 'string') {
+    buf = Buffer.from(secret.trim(), 'utf8');
+  } else {
+    throw new TypeError('signingSecret must be a string, Buffer, or Uint8Array of at least 16 bytes');
   }
-  const buf = Buffer.isBuffer(secret)
-    ? secret
-    : secret instanceof Uint8Array
-      ? Buffer.from(secret)
-      : Buffer.from(String(secret).trim(), 'utf8');
   if (buf.byteLength < 16) {
-    throw new Error('HITL_SIGNING_SECRET must be at least 16 bytes when configured');
+    throw new Error('signingSecret must be at least 16 bytes');
   }
   return buf;
 }
@@ -49,10 +49,9 @@ function resolveDefaultSigningSecret(envSecret = process.env.HITL_SIGNING_SECRET
 }
 
 const DEFAULT_SIGNING_SECRET = resolveDefaultSigningSecret();
-// In-process single-use replay tracker (receiptId -> expiryMs).
+// In-process single-use replay tracker (receiptId -> expiryMs) and WeakMap ledger for Set callers.
 const DEFAULT_CONSUMED_RECEIPTS = new Map();
-// Companion expiry metadata for legacy Set callers so consumed receipts still expire.
-const SET_RECEIPT_EXPIRIES = new WeakMap();
+const SET_EXPIRY_LEDGER = new WeakMap();
 
 export function canonicalizeValue(value, activeStack = new WeakSet()) {
   if (value === undefined) {
@@ -93,7 +92,7 @@ export function computePayloadDigest(toolName, args = {}, targetSystem = 'unspec
 }
 
 function signApprovalCard(fields, secret = DEFAULT_SIGNING_SECRET) {
-  const validatedSecret = normalizeSigningSecret(secret);
+  const keyBuf = normalizeSigningSecret(secret);
   const canonical = canonicalizeValue({
     receiptId: fields.receiptId,
     actionSummary: fields.actionSummary,
@@ -103,7 +102,7 @@ function signApprovalCard(fields, secret = DEFAULT_SIGNING_SECRET) {
     payloadDigest: fields.payloadDigest,
     expiresAt: fields.expiresAt,
   });
-  return crypto.createHmac('sha256', validatedSecret).update(canonical, 'utf8').digest('hex');
+  return crypto.createHmac('sha256', keyBuf).update(canonical, 'utf8').digest('hex');
 }
 
 function isPositiveMoneyValue(v) {
@@ -169,7 +168,7 @@ export function evaluateToolAction({
   ttlMs = 15 * 60 * 1000,
   signingSecret = DEFAULT_SIGNING_SECRET,
 }) {
-  const validatedSecret = normalizeSigningSecret(signingSecret);
+  const keyBuf = normalizeSigningSecret(signingSecret);
   const classification = classifyToolRisk(toolName, args);
   const payloadDigest = computePayloadDigest(toolName, args, targetSystem);
 
@@ -198,7 +197,7 @@ export function evaluateToolAction({
     payloadDigest,
     approvalCard: {
       ...cardBase,
-      signature: signApprovalCard(cardBase, validatedSecret),
+      signature: signApprovalCard(cardBase, keyBuf),
     },
   };
 }
@@ -217,14 +216,14 @@ function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
     return true;
   }
   if (store instanceof Set) {
-    let expiries = SET_RECEIPT_EXPIRIES.get(store);
-    if (!expiries) {
-      expiries = new Map();
-      SET_RECEIPT_EXPIRIES.set(store, expiries);
+    let ledger = SET_EXPIRY_LEDGER.get(store);
+    if (!ledger) {
+      ledger = new Map();
+      SET_EXPIRY_LEDGER.set(store, ledger);
     }
-    for (const [id, exp] of expiries.entries()) {
+    for (const [id, exp] of ledger.entries()) {
       if (nowMs >= exp) {
-        expiries.delete(id);
+        ledger.delete(id);
         store.delete(id);
       }
     }
@@ -232,7 +231,7 @@ function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
       return false;
     }
     store.add(receiptId);
-    expiries.set(receiptId, expiryMs);
+    ledger.set(receiptId, expiryMs);
     return true;
   }
   throw new TypeError('consumedReceipts must be an in-memory Map or Set');
@@ -248,7 +247,7 @@ export function verifyApprovalReceipt({
   signingSecret = DEFAULT_SIGNING_SECRET,
   consumedReceipts = DEFAULT_CONSUMED_RECEIPTS,
 }) {
-  const validatedSecret = normalizeSigningSecret(signingSecret);
+  const keyBuf = normalizeSigningSecret(signingSecret);
   if (!approvalCard || typeof approvalCard !== 'object' || approved !== true) {
     return { allowed: false, reason: 'human_approval_missing_or_denied' };
   }
@@ -259,7 +258,7 @@ export function verifyApprovalReceipt({
   ) {
     return { allowed: false, reason: 'invalid_approval_card_signature' };
   }
-  const expectedSig = signApprovalCard(approvalCard, validatedSecret);
+  const expectedSig = signApprovalCard(approvalCard, keyBuf);
   const sigBuf = Buffer.from(approvalCard.signature, 'utf8');
   const expBuf = Buffer.from(expectedSig, 'utf8');
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
@@ -288,33 +287,18 @@ function runSelfTest() {
 
   assert.throws(() => resolveDefaultSigningSecret('too-short'), /at least 16 bytes/);
   assert.throws(
-    () =>
-      evaluateToolAction({
-        toolName: 'send_email',
-        args: { to: 'a@example.com' },
-        targetSystem: 'gmail',
-        signingSecret: 'x',
-      }),
+    () => evaluateToolAction({ toolName: 'send_email', args: {}, signingSecret: 'short' }),
     /at least 16 bytes/
   );
   assert.throws(
-    () =>
-      verifyApprovalReceipt({
-        approvalCard: null,
-        toolName: 'send_email',
-        signingSecret: 'x',
-      }),
+    () => verifyApprovalReceipt({ approvalCard: {}, toolName: 'send_email', approved: true, signingSecret: '1' }),
     /at least 16 bytes/
   );
 
-  // Sparse arrays canonicalize holes as null to match JSON transport
-  // eslint-disable-next-line no-sparse-arrays
-  const sparse = [1, , 3];
-  assert.equal(canonicalizeValue(sparse), '[1,null,3]');
-  assert.equal(
-    computePayloadDigest('send_report', { rows: sparse }, 'gmail'),
-    computePayloadDigest('send_report', { rows: [1, null, 3] }, 'gmail')
-  );
+  // Sparse arrays match JSON transport canonicalization ([null,null,"ok"])
+  const sparse = [];
+  sparse[2] = 'ok';
+  assert.equal(canonicalizeValue(sparse), '[null,null,"ok"]');
 
   // Shared non-circular DAG subobjects succeed; true cycles reject
   const sharedMeta = { department: 'ops', region: 'us-central' };
@@ -460,49 +444,48 @@ function runSelfTest() {
   assert.equal(replayVerify.allowed, false);
   assert.equal(replayVerify.reason, 'approval_receipt_already_used');
 
-  // Legacy Set replay store prunes expired entries when later receipts are verified
+  // Legacy Set store also expires consumed entries once their TTL passes
   const legacySet = new Set();
-  const setEval1 = evaluateToolAction({
+  const shortCardA = evaluateToolAction({
     toolName: 'send_email',
     args: sendArgsA,
     targetSystem: 'gmail',
     nowMs: fixedNow,
-    ttlMs: 10_000,
+    ttlMs: 5_000,
   });
-  const setEval2 = evaluateToolAction({
+  const shortCardB = evaluateToolAction({
     toolName: 'send_email',
     args: sendArgsA,
     targetSystem: 'gmail',
-    nowMs: fixedNow + 20_000,
-    ttlMs: 60_000,
+    nowMs: fixedNow + 6_000,
+    ttlMs: 5_000,
   });
   assert.equal(
     verifyApprovalReceipt({
-      approvalCard: setEval1.approvalCard,
+      approvalCard: shortCardA.approvalCard,
       toolName: 'send_email',
       proposedArgs: sendArgsA,
       targetSystem: 'gmail',
       approved: true,
-      nowMs: fixedNow + 5_000,
+      nowMs: fixedNow + 1_000,
       consumedReceipts: legacySet,
     }).allowed,
     true
   );
-  assert.equal(legacySet.has(setEval1.approvalCard.receiptId), true);
+  assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), true);
   assert.equal(
     verifyApprovalReceipt({
-      approvalCard: setEval2.approvalCard,
+      approvalCard: shortCardB.approvalCard,
       toolName: 'send_email',
       proposedArgs: sendArgsA,
       targetSystem: 'gmail',
       approved: true,
-      nowMs: fixedNow + 25_000,
+      nowMs: fixedNow + 7_000,
       consumedReceipts: legacySet,
     }).allowed,
     true
   );
-  assert.equal(legacySet.has(setEval1.approvalCard.receiptId), false, 'Expired Set receipt must be pruned');
-  assert.equal(legacySet.has(setEval2.approvalCard.receiptId), true);
+  assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), false, 'Expired Set receipt must be evicted');
 
   console.log('hitl_risk_gate self-test passed (44 assertions)');
 }

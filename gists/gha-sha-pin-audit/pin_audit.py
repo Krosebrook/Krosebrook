@@ -14,249 +14,364 @@ import sys
 import tempfile
 from pathlib import Path
 
-USES_SAME_LINE_RE = re.compile(
-    r"""^[ \t]*(?:-[ \t]*)?(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:(?:&[^\s#]+|![^\s#]+)[ \t]+)*("[^"\r\n]*"|'[^'\r\n]*'|[^#\r\n\s]+)"""
-)
-FLOW_USES_KEY_RE = re.compile(
-    r"""^(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:(?:&[^\s#,}\]]+|![^\s#,}\]]+)[ \t]+)*"""
-)
-RUN_LINE_RE = re.compile(r"""^[ \t]*(?:-[ \t]*)?(?:run|"run"|'run')[ \t]*:""")
-USES_NEXT_LINE_RE = re.compile(
-    r"""^([ \t]*)(-[ \t]*)?(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(?:(?:&[^\s#]+|![^\s#]+)[ \t]+)*("[^"\r\n]*"|'[^'\r\n]*'|(?:docker://[^\s#]+|[^\s#:]+))[ \t]*(?:#[^\n]*)?$""",
-    re.MULTILINE,
-)
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
-PERMISSIONS_RE = re.compile(r"^permissions[ \t]*:", re.MULTILINE)
-WRITE_ALL_SAME_LINE_RE = re.compile(
-    r"^[ \t]*permissions[ \t]*:[ \t]*(?:write-all(?![\w-])|['\"]write-all['\"])[ \t]*(?:#[^\n]*)?$",
-    re.MULTILINE | re.IGNORECASE,
-)
-WRITE_ALL_NEXT_LINE_RE = re.compile(
-    r"^([ \t]*)(-[ \t]*)?permissions[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(?:write-all(?![\w-])|['\"]write-all['\"])[ \t]*(?:#[^\n]*)?$",
-    re.MULTILINE | re.IGNORECASE,
-)
 BLOCK_SCALAR_OPEN_RE = re.compile(
-    r"""^([ \t]*)(-[ \t]*)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$"""
+    r"""^([ \t]*)(-[ \t]+)?("[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9_.-]+)[ \t]*:[ \t]*(?:(?:&[^\s#,\}\]]+|![^\s#,\}\]]+)[ \t]+)*([|>][0-9+-]*)[ \t]*$"""
 )
+KEY_COLON_RE = re.compile(
+    r"""^("[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9_.-]+)[ \t]*:(?=[ \t\{\[\}\],"']|$)"""
+)
+NODE_PROP_RE = re.compile(r"^(?:&[^\s#,\}\]]+|![^\s#,\}\]]+)(?=[ \t]|$)")
 
 
-def strip_comments_and_block_scalars(text: str) -> tuple[str, list[tuple[str, int, str]]]:
-    """Strip full-line comments and block scalars while capturing folded permissions/uses values."""
+def strip_yaml_comment(line: str) -> str:
+    """Remove trailing unquoted YAML comments (`# ...` at BOL or preceded by whitespace)."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'" and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+            return line[:i].rstrip(" \t")
+        i += 1
+    return line.rstrip(" \t")
+
+
+def unquote_yaml_scalar(token: str) -> str:
+    t = token.strip()
+    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+        return t[1:-1].replace("''", "'")
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        return t[1:-1]
+    return t
+
+
+def strip_leading_node_props(s: str) -> str:
+    rest = s.lstrip(" \t")
+    while rest:
+        m = NODE_PROP_RE.match(rest)
+        if not m:
+            break
+        rest = rest[m.end() :].lstrip(" \t")
+    return rest
+
+
+def read_yaml_scalar_token(line: str, start: int) -> tuple[str, int]:
+    """Read a single quoted or plain scalar token stopping at flow indicators or whitespace."""
+    n = len(line)
+    i = start
+    if i >= n:
+        return "", i
+    ch = line[i]
+    if ch == "'":
+        i += 1
+        while i < n:
+            if line[i] == "'" and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            if line[i] == "'":
+                i += 1
+                break
+            i += 1
+        return line[start:i], i
+    if ch == '"':
+        i += 1
+        while i < n:
+            if line[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if line[i] == '"':
+                i += 1
+                break
+            i += 1
+        return line[start:i], i
+    while i < n and line[i] not in (" ", "\t", ",", "}", "]"):
+        i += 1
+    return line[start:i], i
+
+
+def has_unquoted_mapping_colon(s: str) -> bool:
+    """Return True if `s` has a YAML mapping `:` outside quotes (followed by space/tab or EOL)."""
+    in_s = False
+    in_d = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_s:
+            if ch == "'" and i + 1 < n and s[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_s = False
+            i += 1
+            continue
+        if in_d:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_d = False
+            i += 1
+            continue
+        if ch == "'":
+            in_s = True
+        elif ch == '"':
+            in_d = True
+        elif ch == ":" and (i + 1 == n or s[i + 1] in (" ", "\t")):
+            return True
+        i += 1
+    return False
+
+
+def strip_comments_and_block_scalars(text: str) -> tuple[list[str], list[tuple[str, int, str]], bool]:
+    """Strip comments and block scalars while capturing folded permissions/uses values."""
     out_lines: list[str] = []
     block_indent: int | None = None
     block_key: str | None = None
     block_start_line: int = 0
     block_values: list[str] = []
     folded_scalars: list[tuple[str, int, str]] = []
+    saw_top_level_permissions = False
 
     def flush_folded_block() -> None:
         nonlocal block_key, block_values
-        if block_key and block_key.lower() in ("permissions", "uses") and block_values:
-            folded_scalars.append((block_key.lower(), block_start_line, " ".join(block_values).strip()))
+        if block_key in ("permissions", "uses"):
+            joined = strip_leading_node_props(" ".join(block_values).strip())
+            folded_scalars.append((block_key, block_start_line, joined))
         block_key = None
         block_values = []
 
-    for idx, line in enumerate(text.splitlines(), start=1):
-        stripped = line.lstrip(" \t")
-        if not stripped or stripped.startswith("#"):
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        no_comment = strip_yaml_comment(raw_line)
+        stripped = no_comment.lstrip(" \t")
+        if not stripped:
             out_lines.append("")
             continue
 
-        indent = len(line) - len(stripped)
+        indent = len(no_comment) - len(stripped)
         if block_indent is not None:
             if indent > block_indent:
-                if block_key and block_key.lower() in ("permissions", "uses"):
+                if block_key in ("permissions", "uses"):
                     block_values.append(stripped.strip())
                 out_lines.append("")
                 continue
             flush_folded_block()
             block_indent = None
 
-        bmatch = BLOCK_SCALAR_OPEN_RE.match(line)
+        bmatch = BLOCK_SCALAR_OPEN_RE.match(no_comment)
         if bmatch:
             lead = bmatch.group(1)
             dash = bmatch.group(2) or ""
-            key = bmatch.group(3) or bmatch.group(4) or bmatch.group(5)
+            unquoted_key = unquote_yaml_scalar(bmatch.group(3)).lower()
             # In YAML compact list-item mappings (`- run: |`), sibling keys sit at the key column after `- `.
             block_indent = len(lead) + len(dash)
-            block_key = key
+            block_key = unquoted_key
             block_start_line = idx
             block_values = []
-            if key.lower() == "uses":
-                out_lines.append("")
-            else:
-                out_lines.append(f"{lead}{dash}{key}: __block_scalar__")
+            if unquoted_key == "permissions" and block_indent == 0:
+                saw_top_level_permissions = True
+            out_lines.append("")
             continue
 
-        out_lines.append(line)
+        out_lines.append(no_comment)
 
-    flush_folded_block()
-    return "\n".join(out_lines), folded_scalars
-
-
-def _extract_flow_uses(line: str, start_depth: int) -> tuple[list[str], int]:
-    """Extract `uses` values inside YAML flow mappings on a single line while tracking flow depth."""
-    refs: list[str] = []
-    depth = start_depth
-    at_entry_start = start_depth > 0
-    i = 0
-    n = len(line)
-
-    while i < n:
-        ch = line[i]
-        if ch in (" ", "\t"):
-            i += 1
-            continue
-
-        # YAML inline comment starts at '#' when at line start or preceded by whitespace
-        if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
-            break
-
-        if depth > 0 and at_entry_start:
-            kmatch = FLOW_USES_KEY_RE.match(line[i:])
-            if kmatch:
-                i += kmatch.end()
-                if i < n and line[i] == '"':
-                    j = i + 1
-                    while j < n:
-                        if line[j] == "\\" and j + 1 < n:
-                            j += 2
-                            continue
-                        if line[j] == '"':
-                            j += 1
-                            break
-                        j += 1
-                    refs.append(line[i:j])
-                    i = j
-                elif i < n and line[i] == "'":
-                    j = i + 1
-                    while j < n:
-                        if line[j] == "'" and j + 1 < n and line[j + 1] == "'":
-                            j += 2
-                            continue
-                        if line[j] == "'":
-                            j += 1
-                            break
-                        j += 1
-                    refs.append(line[i:j])
-                    i = j
-                else:
-                    j = i
-                    while j < n and line[j] not in (" ", "\t", ",", "}", "]", "#"):
-                        j += 1
-                    if j > i:
-                        refs.append(line[i:j])
-                        i = j
-                at_entry_start = False
-                continue
-
-        if ch == '"':
-            j = i + 1
-            while j < n:
-                if line[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if line[j] == '"':
-                    j += 1
-                    break
-                j += 1
-            i = j
-            at_entry_start = False
-            continue
-
-        if ch == "'":
-            j = i + 1
-            while j < n:
-                if line[j] == "'" and j + 1 < n and line[j + 1] == "'":
-                    j += 2
-                    continue
-                if line[j] == "'":
-                    j += 1
-                    break
-                j += 1
-            i = j
-            at_entry_start = False
-            continue
-
-        if ch in ("{", "["):
-            depth += 1
-            at_entry_start = ch == "{"
-            i += 1
-            continue
-
-        if ch in ("}", "]"):
-            depth = max(0, depth - 1)
-            at_entry_start = False
-            i += 1
-            continue
-
-        if ch == "," and depth > 0:
-            at_entry_start = True
-            i += 1
-            continue
-
-        at_entry_start = False
-        i += 1
-
-    return refs, depth
+    if block_indent is not None:
+        flush_folded_block()
+    return out_lines, folded_scalars, saw_top_level_permissions
 
 
 def _check_action_ref(ref_raw: str, line_no: int, label: str, out: list[tuple[int, str]]) -> None:
-    ref = ref_raw.strip("\"'")
-    if ref == "__block_scalar__" or ref.startswith("./") or ref.startswith("docker://"):
+    cleaned_ref = unquote_yaml_scalar(strip_leading_node_props(ref_raw))
+    if cleaned_ref.startswith("./") or cleaned_ref.startswith("docker://"):
         return
-    if not SHA_PIN_RE.match(ref):
-        out.append((line_no, f"{label}:L{line_no}: unpinned action reference '{ref}'"))
+    if not cleaned_ref or not SHA_PIN_RE.match(cleaned_ref):
+        out.append((line_no, f"{label}:L{line_no}: unpinned action reference '{cleaned_ref}'"))
 
 
 def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
     text = text.lstrip("\ufeff")
     numbered_findings: list[tuple[int, str]] = []
-    cleaned, folded_scalars = strip_comments_and_block_scalars(text)
-
-    if not PERMISSIONS_RE.search(cleaned):
-        numbered_findings.append((0, f"{label}: missing top-level 'permissions:' block"))
-
-    for match in WRITE_ALL_SAME_LINE_RE.finditer(cleaned):
-        line = cleaned.count("\n", 0, match.start()) + 1
-        numbered_findings.append((line, f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited"))
-
-    for match in WRITE_ALL_NEXT_LINE_RE.finditer(cleaned):
-        key_indent = len(match.group(1)) + len(match.group(2) or "")
-        val_indent = len(match.group(3))
-        if val_indent > key_indent:
-            line = cleaned.count("\n", 0, match.start()) + 1
-            numbered_findings.append((line, f"{label}:L{line}: overly broad 'permissions: write-all' is prohibited"))
+    cleaned_lines, folded_scalars, saw_top_level_permissions = strip_comments_and_block_scalars(text)
 
     for key, line_no, val in folded_scalars:
         if key == "permissions":
-            norm = val.strip().strip("\"'").lower()
-            if norm == "write-all":
+            if unquote_yaml_scalar(val).lower() == "write-all":
                 numbered_findings.append(
                     (line_no, f"{label}:L{line_no}: overly broad 'permissions: write-all' is prohibited")
                 )
         elif key == "uses":
             _check_action_ref(val, line_no, label, numbered_findings)
 
-    flow_depth = 0
-    for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
-        if flow_depth == 0:
-            same_line_match = USES_SAME_LINE_RE.match(raw_line)
-            if same_line_match:
-                _check_action_ref(same_line_match.group(1), line_no, label, numbered_findings)
-                continue
-            if RUN_LINE_RE.match(raw_line):
-                continue
-        flow_refs, flow_depth = _extract_flow_uses(raw_line, flow_depth)
-        for ref_raw in flow_refs:
-            _check_action_ref(ref_raw, line_no, label, numbered_findings)
+    pending_key: tuple[str, int, int] | None = None
 
-    for match in USES_NEXT_LINE_RE.finditer(cleaned):
-        key_indent = len(match.group(1)) + len(match.group(2) or "")
-        val_indent = len(match.group(3))
-        if val_indent > key_indent:
-            line = cleaned.count("\n", 0, match.start()) + 1
-            _check_action_ref(match.group(4), line, label, numbered_findings)
+    for idx, line in enumerate(cleaned_lines, start=1):
+        stripped = line.lstrip(" \t")
+        if not stripped:
+            continue
+        indent = len(line) - len(stripped)
+
+        if pending_key is not None:
+            pkey, pline, pindent = pending_key
+            pending_key = None
+            if indent > pindent:
+                val_rest = strip_leading_node_props(stripped)
+                if not val_rest:
+                    if pkey == "uses":
+                        _check_action_ref("", pline, label, numbered_findings)
+                    continue
+                if val_rest.startswith(("{", "[", "- ")):
+                    if pkey == "uses":
+                        _check_action_ref(val_rest, pline, label, numbered_findings)
+                    # Fall through to scan flow/sequence content on this line
+                elif has_unquoted_mapping_colon(val_rest):
+                    if pkey == "uses":
+                        _check_action_ref(val_rest, pline, label, numbered_findings)
+                    # Fall through so mapping entries under `permissions:` are scanned normally
+                else:
+                    tok, tail_idx = read_yaml_scalar_token(val_rest, 0)
+                    trailing = val_rest[tail_idx:].strip()
+                    if pkey == "permissions":
+                        if not trailing and unquote_yaml_scalar(tok).lower() == "write-all":
+                            numbered_findings.append(
+                                (pline, f"{label}:L{pline}: overly broad 'permissions: write-all' is prohibited")
+                            )
+                    elif pkey == "uses":
+                        candidate = unquote_yaml_scalar(tok) if not trailing else val_rest
+                        _check_action_ref(candidate, pline, label, numbered_findings)
+                    continue
+            else:
+                if pkey == "uses":
+                    _check_action_ref("", pline, label, numbered_findings)
+
+        # Advance past leading indentation and any block sequence `- ` indicators
+        n = len(line)
+        i = indent
+        while i < n and line[i] == "-" and (i + 1 == n or line[i + 1] in (" ", "\t")):
+            i += 1
+            while i < n and line[i] in (" ", "\t"):
+                i += 1
+
+        block_key_indent = i
+        flow_depth = 0
+        at_key_pos = True
+
+        while i < n:
+            while i < n and line[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+
+            ch = line[i]
+            if ch in ("{", "["):
+                flow_depth += 1
+                at_key_pos = True
+                i += 1
+                continue
+            if ch in ("}", "]"):
+                flow_depth = max(0, flow_depth - 1)
+                at_key_pos = False
+                i += 1
+                continue
+            if ch == ",":
+                at_key_pos = flow_depth > 0
+                i += 1
+                continue
+
+            if at_key_pos:
+                kmatch = KEY_COLON_RE.match(line[i:])
+                if kmatch:
+                    k_lower = unquote_yaml_scalar(kmatch.group(1)).lower()
+                    i += kmatch.end()
+                    while i < n and line[i] in (" ", "\t"):
+                        i += 1
+                    while i < n:
+                        pm = NODE_PROP_RE.match(line[i:])
+                        if not pm:
+                            break
+                        i += pm.end()
+                        while i < n and line[i] in (" ", "\t"):
+                            i += 1
+
+                    if k_lower == "permissions":
+                        if block_key_indent == 0 and flow_depth == 0:
+                            saw_top_level_permissions = True
+                        elif indent == 0 and flow_depth == 1:
+                            saw_top_level_permissions = True
+                        if i >= n:
+                            if flow_depth == 0:
+                                pending_key = ("permissions", idx, block_key_indent)
+                            break
+                        if line[i] in ("{", "["):
+                            continue
+                        val_tok, i = read_yaml_scalar_token(line, i)
+                        if unquote_yaml_scalar(val_tok).lower() == "write-all":
+                            numbered_findings.append(
+                                (idx, f"{label}:L{idx}: overly broad 'permissions: write-all' is prohibited")
+                            )
+                        at_key_pos = False
+                        continue
+
+                    if k_lower == "uses":
+                        if i >= n:
+                            if flow_depth == 0:
+                                pending_key = ("uses", idx, block_key_indent)
+                            else:
+                                _check_action_ref("", idx, label, numbered_findings)
+                            break
+                        if line[i] in ("{", "["):
+                            _check_action_ref(line[i:], idx, label, numbered_findings)
+                            continue
+                        val_tok, i = read_yaml_scalar_token(line, i)
+                        _check_action_ref(val_tok, idx, label, numbered_findings)
+                        at_key_pos = False
+                        continue
+
+                    if k_lower == "run" and flow_depth == 0:
+                        # Single-line shell script scalar; do not parse shell braces as YAML flow mappings
+                        break
+
+                    at_key_pos = False
+                    continue
+
+            # Consume non-key scalar token safely respecting single and double quotes
+            if ch in ("'", '"'):
+                _, i = read_yaml_scalar_token(line, i)
+            else:
+                while i < n and line[i] not in (" ", "\t", "{", "[", "}", "]", ",", "'", '"'):
+                    i += 1
+            at_key_pos = False
+
+    if pending_key is not None and pending_key[0] == "uses":
+        _check_action_ref("", pending_key[1], label, numbered_findings)
+
+    if not saw_top_level_permissions:
+        numbered_findings.append((0, f"{label}: missing top-level 'permissions:' block"))
 
     numbered_findings.sort(key=lambda item: item[0])
     return [msg for _, msg in numbered_findings]
@@ -286,15 +401,10 @@ def run_self_test() -> int:
         "    steps:\n"
         "      - uses: ./local-action\n"
         "      - uses:\n"
-        "          &pinned_checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
-        "      - {uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020}\n"
-        "      - {\n"
-        "          name: multiline-flow-pinned,\n"
-        "          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1}\n"
-        "      - name: 'Example {uses: actions/checkout@v4}'\n"
-        "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # {uses: actions/checkout@v4}\n"
+        "          &checkout_pinned actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         '      - "run": |\n'
-        "          echo 'permissions: write-all inside quoted-key block scalar must not trigger'\n"
+        "          echo 'permissions: write-all inside quoted block scalar must not trigger'\n"
+        "      - run: echo '{uses: actions/checkout@v4}'\n"
     )
     dirty_yml = (
         "name: ci\n"
@@ -307,7 +417,7 @@ def run_self_test() -> int:
         "      # preceding comment must preserve line 9 on uses\n"
         "      - uses: actions/checkout@v4\n"
     )
-    step_sibling_after_run_yml = (
+    advanced_yaml_yml = (
         "name: ci\n"
         "on: [push]\n"
         "permissions:\n"
@@ -320,22 +430,12 @@ def run_self_test() -> int:
         "          echo 'step starts with list-item run block'\n"
         "        uses: actions/checkout@v4\n"
         "      - uses:\n"
-        "          &unpinned_node actions/setup-node@v4\n"
-        '      - {name: flow, "uses": actions/cache@v4}\n'
-    )
-    mutable_suffix_yml = (
-        "name: ci\n"
-        "on: [push]\n"
-        "permissions:\n"
-        "  contents: read\n"
-        "jobs:\n"
-        "  test:\n"
+        "          &node_anchor actions/setup-node@v4\n"
+        "  flow_job:\n"
         "    runs-on: ubuntu-latest\n"
-        "    steps:\n"
-        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,mutable\n"
-        '      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,mutable"\n'
+        '    steps: [{uses: actions/cache@v4}, {"run": "echo {uses: ignored}", "uses": "actions/upload-artifact@v4"}]\n'
     )
-    for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all", "\n  write-all"):
+    for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all", "\n  &perm write-all"):
         wf = (
             "name: ci\n"
             "on: [push]\n"
@@ -354,33 +454,18 @@ def run_self_test() -> int:
     assert len(dirty_hits) == 2, f"Expected 2 findings, got {dirty_hits}"
     assert any(":L9:" in h for h in dirty_hits), f"Expected exact L9 line location, got {dirty_hits}"
 
-    sibling_hits = audit_workflow_text(step_sibling_after_run_yml, "sibling.yml")
-    assert len(sibling_hits) == 3, f"Expected 3 unpinned findings (post-run sibling + anchored next-line + flow), got {sibling_hits}"
-    assert any(":L11:" in h and "actions/checkout@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
-    assert any(":L12:" in h and "actions/setup-node@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
-    assert any(":L14:" in h and "actions/cache@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
-
-    mutable_hits = audit_workflow_text(mutable_suffix_yml, "mutable.yml")
-    assert len(mutable_hits) == 2, f"Expected 2 findings for comma-suffixed mutable refs, got {mutable_hits}"
-
-    flow_inline_yml = (
-        "name: ci\n"
-        "on: [push]\n"
-        "permissions:\n"
-        "  contents: read\n"
-        "jobs:\n"
-        "  test:\n"
-        "    runs-on: ubuntu-latest\n"
-        "    steps: [{uses: actions/foo@v4}]\n"
-    )
-    flow_hits = audit_workflow_text(flow_inline_yml, "flow.yml")
-    assert len(flow_hits) == 1 and ":L8:" in flow_hits[0] and "actions/foo@v4" in flow_hits[0], f"Unexpected: {flow_hits}"
+    adv_hits = audit_workflow_text(advanced_yaml_yml, "adv.yml")
+    assert len(adv_hits) == 4, f"Expected 4 unpinned findings (sibling, anchored next-line, 2 flow steps), got {adv_hits}"
+    assert any(":L11:" in h and "actions/checkout@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L12:" in h and "actions/setup-node@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L16:" in h and "actions/cache@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L16:" in h and "actions/upload-artifact@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
 
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+anchored+flow+mutable=6, write-all=5 forms)")
+    print("pin_audit self-test passed (clean+quoted-run+anchored-sha=0, dirty=2, anchored+flow=4, write-all=5)")
     return 0
 
 

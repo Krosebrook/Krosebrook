@@ -23,7 +23,10 @@ from pathlib import Path
 
 IDENT_PART = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
 QUAL_IDENT = rf"({IDENT_PART}(?:\s*\.\s*{IDENT_PART})?)"
-QUAL_IDENT_ITEM_RE = re.compile(rf"^\s*{QUAL_IDENT}\s*$")
+DROP_TARGET_ITEM_RE = re.compile(
+    rf"""^\s*(?:ONLY\s+(?=["a-zA-Z_]))?{QUAL_IDENT}(?:\s*\*)?(?:\s+(?:CASCADE|RESTRICT))?\s*$""",
+    re.IGNORECASE,
+)
 
 CREATE_TABLE_RE = re.compile(
     rf"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?{QUAL_IDENT}(?=\s|\(|$)",
@@ -244,19 +247,11 @@ def normalize_table_key(raw_ident: str) -> tuple[str, str, bool]:
     return f"{c_schema}.{c_table}", f"{d_schema}.{d_table}", c_schema == '"public"'
 
 
-def _strip_drop_options(fragment: str) -> str:
-    s = re.sub(r"^\s*ONLY\s+", "", fragment.strip(), count=1, flags=re.IGNORECASE).strip()
-    # Only strip trailing CASCADE/RESTRICT when it follows a complete identifier, never after `.` or `,`.
-    if not QUAL_IDENT_ITEM_RE.match(s):
-        s = re.sub(r"(?<=[^\s.,])\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", s, flags=re.IGNORECASE).strip()
-    return s
-
-
 def parse_drop_table_targets(raw_tail: str) -> list[str]:
+    """Parse DROP TABLE target list supporting ONLY, `*`, spaces after schema dot, and CASCADE/RESTRICT."""
     targets: list[str] = []
     for chunk in split_top_level_commas(raw_tail.strip()):
-        stripped_chunk = _strip_drop_options(chunk)
-        m = QUAL_IDENT_ITEM_RE.match(stripped_chunk)
+        m = DROP_TARGET_ITEM_RE.match(chunk)
         if m:
             targets.append(m.group(1))
     return targets
@@ -450,9 +445,6 @@ def audit_path(target: Path) -> list[str]:
 
 
 def run_self_test() -> int:
-    assert parse_drop_table_targets("ONLY public.recreated_only CASCADE") == ["public.recreated_only"]
-    assert parse_drop_table_targets("public. cascade") == ["public. cascade"]
-
     clean_sql = """
     /* outer comment /* nested comment */ still outer */
     CREATE OR REPLACE FUNCTION public.touch_updated_at() RETURNS trigger AS $fn$
@@ -466,7 +458,7 @@ def run_self_test() -> int:
 
     CREATE TABLE public.temp_stage_a (id int);
     CREATE TABLE public.temp_stage_b (id int);
-    DROP TABLE IF EXISTS public.temp_stage_a, public.temp_stage_b CASCADE;
+    DROP TABLE IF EXISTS ONLY public.temp_stage_a, ONLY public.temp_stage_b CASCADE;
 
     CREATE TABLE public.cascade (id int);
     DROP TABLE public. cascade;
@@ -515,12 +507,12 @@ def run_self_test() -> int:
     assert audit_sql_files([("clean.sql", clean_sql)]) == []
     vuln_hits = audit_sql_files([("vuln.sql", vulnerable_sql)])
     assert len(vuln_hits) == 11, f"Expected 11 findings, got {len(vuln_hits)}: {vuln_hits}"
-    assert any("public.recreated_only" in h for h in vuln_hits)
     assert any("audit_ledger" in h for h in vuln_hits)
     assert any("export_snapshot" in h for h in vuln_hits)
     assert any('public."Notes"' in h for h in vuln_hits)
     assert any('public."a""b"' in h for h in vuln_hits)
     assert any("public.toggled" in h for h in vuln_hits)
+    assert any("public.recreated_only" in h for h in vuln_hits)
     assert any("notes_update_own" in h for h in vuln_hits)
     assert any("notes_insert_nested" in h for h in vuln_hits)
     assert any("notes_insert_multi_role" in h for h in vuln_hits)
@@ -532,7 +524,7 @@ def run_self_test() -> int:
         p.write_bytes(b"\xef\xbb\xbf" + clean_sql.encode("utf-8"))
         assert audit_path(Path(tmp)) == []
 
-    print("rls_audit self-test passed (clean=0 findings, vulnerable=11 findings)")
+    print("rls_audit self-test passed (clean+drop-only+cascade-ident=0, vulnerable=11)")
     return 0
 
 

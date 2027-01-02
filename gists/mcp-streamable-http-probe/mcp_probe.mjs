@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency Node 22+ probe for Streamable HTTP MCP servers (2025-11-25 protocol).
 // Supports JSON and incremental SSE (text/event-stream) responses across LF, CRLF, CR,
-// and mixed blank-line delimiters, server ping replies, MCP-Protocol-Version propagation,
+// and mixed blank-line delimiters, bounded server ping replies with MCP-Protocol-Version,
 // notifications/initialized, mcp-session-id echo, /health probes, and 401/403 checks.
 
 import assert from 'node:assert/strict';
@@ -96,7 +96,7 @@ export async function probeMcpEndpoint(
     requireAuthRejection = false,
     healthUrl = null,
     protocolVersion = '2025-11-25',
-    pongTimeoutMs = 1_000,
+    pongTimeoutMs = 1_500,
   } = options;
 
   let healthOk = null;
@@ -160,8 +160,7 @@ export async function probeMcpEndpoint(
         signal: AbortSignal.timeout(pongTimeoutMs),
       });
     } catch (err) {
-      // If the server delays acknowledging the pong POST, abort after pongTimeoutMs and resume SSE parsing.
-      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         return;
       }
       throw err;
@@ -248,8 +247,8 @@ async function runSelfTest() {
   let sawInitializedNotification = false;
   let sawProtocolHeader = false;
   let sawPingReply = false;
-  let sawPingProtocolHeader = false;
-  const openSseSockets = new Set();
+  let sawInitPingProtocolHeader = false;
+  const openSockets = new Set();
 
   // Direct unit checks on SSE boundary splitting across homogeneous and mixed delimiters
   assert.ok(SSE_EVENT_BOUNDARY_RE.test('data: {}\n\n'));
@@ -272,7 +271,10 @@ async function runSelfTest() {
       return;
     }
 
-    const useKeepAliveSse = req.url?.startsWith('/mcp-sse');
+    const useKeepAliveSse = req.url === '/mcp-sse';
+    const stallPong = req.url === '/mcp-stall-pong';
+    const rejectPong = req.url === '/mcp-reject-pong';
+
     let raw = '';
     req.on('data', (c) => {
       raw += c;
@@ -280,19 +282,19 @@ async function runSelfTest() {
     req.on('end', () => {
       const msg = JSON.parse(raw);
       if (msg.id === 99 && msg.result && !msg.method) {
-        if (req.url === '/mcp-sse-bad-pong') {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
+        sawPingReply = true;
+        if (req.headers['mcp-protocol-version'] === '2025-11-25') {
+          sawInitPingProtocolHeader = true;
+        }
+        if (rejectPong) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Pong rejected' }));
           return;
         }
-        if (req.url === '/mcp-sse-slow-pong') {
-          openSseSockets.add(res);
-          req.on('close', () => openSseSockets.delete(res));
+        if (stallPong) {
+          openSockets.add(res);
+          req.on('close', () => openSockets.delete(res));
           return;
-        }
-        sawPingReply = true;
-        if (req.headers['mcp-protocol-version'] === '2025-11-25') {
-          sawPingProtocolHeader = true;
         }
         res.writeHead(202);
         res.end();
@@ -307,7 +309,7 @@ async function runSelfTest() {
       }
 
       const sendPayload = (obj, extraHeaders = {}) => {
-        if (useKeepAliveSse) {
+        if (useKeepAliveSse || stallPong || rejectPong) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             Connection: 'keep-alive',
@@ -315,12 +317,11 @@ async function runSelfTest() {
           });
           const serverPing = { jsonrpc: '2.0', id: 99, method: 'ping', params: {} };
           const serverNotice = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info' } };
-          // Exercise standalone CR (\r\r) and mixed LF+CRLF (\n\r\n) on an open keep-alive SSE stream
           res.write(`: cr-delimited comment\rdata: ${JSON.stringify(serverPing)}\r\r`);
           res.write(`event: message\ndata: ${JSON.stringify(serverNotice)}\n\r\n`);
           res.write(`event: message\ndata: ${JSON.stringify(obj)}\n\r\n`);
-          openSseSockets.add(res);
-          req.on('close', () => openSseSockets.delete(res));
+          openSockets.add(res);
+          req.on('close', () => openSockets.delete(res));
         } else {
           res.writeHead(200, {
             'Content-Type': 'application/json',
@@ -396,24 +397,23 @@ async function runSelfTest() {
     assert.equal(sseOut.toolCount, 2);
     assert.deepEqual(sseOut.tools, ['health_check', 'audit_repo']);
     assert.equal(sawPingReply, true);
-    assert.equal(sawPingProtocolHeader, true);
+    assert.equal(sawInitPingProtocolHeader, true);
 
-    // Delayed pong ack must abort at pongTimeoutMs and still parse the buffered RPC response
-    const slowPongOut = await probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-sse-slow-pong`, 'test-token', {
-      pongTimeoutMs: 100,
+    // Delayed pong acknowledgement aborts cleanly at deadline and consumes buffered SSE frames
+    const stalledOut = await probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-stall-pong`, 'test-token', {
+      pongTimeoutMs: 60,
     });
-    assert.equal(slowPongOut.transport, 'sse');
-    assert.equal(slowPongOut.toolCount, 2);
+    assert.equal(stalledOut.toolCount, 2);
 
-    // Non-OK pong response must fail the probe instead of being silently ignored
+    // Explicit non-2xx pong rejection surfaces an error
     await assert.rejects(
-      () => probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-sse-bad-pong`, 'test-token'),
-      /MCP ping response failed \(500\)/
+      () => probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-reject-pong`, 'test-token'),
+      /MCP ping response failed \(400\)/
     );
 
-    console.log('mcp_probe self-test passed (JSON + mixed-newline SSE + ping/pong header/timeout/error + 401 gate):', JSON.stringify(jsonOut));
+    console.log('mcp_probe self-test passed (JSON + mixed-newline SSE + bounded ping/pong + 401 gate):', JSON.stringify(jsonOut));
   } finally {
-    for (const s of openSseSockets) {
+    for (const s of openSockets) {
       s.end();
     }
     server.close();
