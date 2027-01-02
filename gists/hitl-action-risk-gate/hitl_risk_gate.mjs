@@ -52,6 +52,12 @@ const DEFAULT_SIGNING_SECRET = resolveDefaultSigningSecret();
 // In-process single-use replay tracker (receiptId -> expiryMs) and WeakMap ledger for Set callers.
 const DEFAULT_CONSUMED_RECEIPTS = new Map();
 const SET_EXPIRY_LEDGER = new WeakMap();
+const STORE_PRUNE_WATERMARK = new WeakMap();
+
+function isPlainObject(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 export function canonicalizeValue(value, activeStack = new WeakSet()) {
   if (value === undefined) {
@@ -59,6 +65,9 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   }
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
     throw new TypeError(`Unsupported non-JSON payload value type: ${typeof value}`);
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new TypeError(`Unsupported non-finite number in payload: ${value}`);
   }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
@@ -70,6 +79,10 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   try {
     if (Array.isArray(value)) {
       return `[${Array.from(value, (item) => canonicalizeValue(item, activeStack)).join(',')}]`;
+    }
+    if (!isPlainObject(value)) {
+      const ctorName = value?.constructor?.name || 'Object';
+      throw new TypeError(`Unsupported non-plain object in payload: ${ctorName}`);
     }
     const keys = Object.keys(value)
       .filter((k) => value[k] !== undefined)
@@ -203,11 +216,24 @@ export function evaluateToolAction({
 }
 
 function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
+  if (!(store instanceof Map) && !(store instanceof Set)) {
+    throw new TypeError('consumedReceipts must be an in-memory Map or Set');
+  }
+  let watermark = STORE_PRUNE_WATERMARK.get(store);
+  let prunedAny = false;
   if (store instanceof Map) {
     for (const [id, exp] of store.entries()) {
       if (nowMs >= exp) {
         store.delete(id);
+        prunedAny = true;
       }
+    }
+    if (prunedAny) {
+      watermark = watermark === undefined ? nowMs : Math.max(watermark, nowMs);
+      STORE_PRUNE_WATERMARK.set(store, watermark);
+    }
+    if (watermark !== undefined && expiryMs <= watermark) {
+      return false;
     }
     if (store.has(receiptId)) {
       return false;
@@ -215,26 +241,31 @@ function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
     store.set(receiptId, expiryMs);
     return true;
   }
-  if (store instanceof Set) {
-    let ledger = SET_EXPIRY_LEDGER.get(store);
-    if (!ledger) {
-      ledger = new Map();
-      SET_EXPIRY_LEDGER.set(store, ledger);
-    }
-    for (const [id, exp] of ledger.entries()) {
-      if (nowMs >= exp) {
-        ledger.delete(id);
-        store.delete(id);
-      }
-    }
-    if (store.has(receiptId)) {
-      return false;
-    }
-    store.add(receiptId);
-    ledger.set(receiptId, expiryMs);
-    return true;
+  let ledger = SET_EXPIRY_LEDGER.get(store);
+  if (!ledger) {
+    ledger = new Map();
+    SET_EXPIRY_LEDGER.set(store, ledger);
   }
-  throw new TypeError('consumedReceipts must be an in-memory Map or Set');
+  for (const [id, exp] of ledger.entries()) {
+    if (nowMs >= exp) {
+      ledger.delete(id);
+      store.delete(id);
+      prunedAny = true;
+    }
+  }
+  if (prunedAny) {
+    watermark = watermark === undefined ? nowMs : Math.max(watermark, nowMs);
+    STORE_PRUNE_WATERMARK.set(store, watermark);
+  }
+  if (watermark !== undefined && expiryMs <= watermark) {
+    return false;
+  }
+  if (store.has(receiptId)) {
+    return false;
+  }
+  store.add(receiptId);
+  ledger.set(receiptId, expiryMs);
+  return true;
 }
 
 export function verifyApprovalReceipt({
@@ -490,7 +521,76 @@ function runSelfTest() {
   );
   assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), false, 'Expired Set receipt must be evicted');
 
-  console.log('hitl_risk_gate self-test passed (47 assertions)');
+  // Backward clock step after pruning must still block replay on both Set and Map stores
+  const backwardSetReplay = verifyApprovalReceipt({
+    approvalCard: shortCardA.approvalCard,
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: true,
+    nowMs: fixedNow + 2_000,
+    consumedReceipts: legacySet,
+  });
+  assert.equal(backwardSetReplay.allowed, false);
+
+  const mapRollbackStore = new Map();
+  const mapCardA = evaluateToolAction({
+    toolName: 'send_email',
+    args: sendArgsA,
+    targetSystem: 'gmail',
+    nowMs: fixedNow,
+    ttlMs: 5_000,
+  });
+  const mapCardB = evaluateToolAction({
+    toolName: 'send_email',
+    args: sendArgsA,
+    targetSystem: 'gmail',
+    nowMs: fixedNow + 6_000,
+    ttlMs: 5_000,
+  });
+  assert.equal(
+    verifyApprovalReceipt({
+      approvalCard: mapCardA.approvalCard,
+      toolName: 'send_email',
+      proposedArgs: sendArgsA,
+      targetSystem: 'gmail',
+      approved: true,
+      nowMs: fixedNow + 1_000,
+      consumedReceipts: mapRollbackStore,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    verifyApprovalReceipt({
+      approvalCard: mapCardB.approvalCard,
+      toolName: 'send_email',
+      proposedArgs: sendArgsA,
+      targetSystem: 'gmail',
+      approved: true,
+      nowMs: fixedNow + 7_000,
+      consumedReceipts: mapRollbackStore,
+    }).allowed,
+    true
+  );
+  const backwardMapReplay = verifyApprovalReceipt({
+    approvalCard: mapCardA.approvalCard,
+    toolName: 'send_email',
+    proposedArgs: sendArgsA,
+    targetSystem: 'gmail',
+    approved: true,
+    nowMs: fixedNow + 2_000,
+    consumedReceipts: mapRollbackStore,
+  });
+  assert.equal(backwardMapReplay.allowed, false);
+
+  // Non-plain objects (Date, Map, Set) and non-finite numbers must throw TypeError
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(0) }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(1e12) }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { items: new Set([1]) }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { n: Number.NaN }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { n: Number.POSITIVE_INFINITY }, 'gmail'), TypeError);
+
+  console.log('hitl_risk_gate self-test passed (56 assertions)');
 }
 
 const isDirectRun =
