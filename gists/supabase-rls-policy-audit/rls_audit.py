@@ -244,13 +244,18 @@ def normalize_table_key(raw_ident: str) -> tuple[str, str, bool]:
     return f"{c_schema}.{c_table}", f"{d_schema}.{d_table}", c_schema == '"public"'
 
 
+def _strip_drop_options(fragment: str) -> str:
+    s = re.sub(r"^\s*ONLY\s+", "", fragment.strip(), count=1, flags=re.IGNORECASE).strip()
+    # Only strip trailing CASCADE/RESTRICT when it follows a complete identifier, never after `.` or `,`.
+    if not QUAL_IDENT_ITEM_RE.match(s):
+        s = re.sub(r"(?<=[^\s.,])\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", s, flags=re.IGNORECASE).strip()
+    return s
+
+
 def parse_drop_table_targets(raw_tail: str) -> list[str]:
-    cleaned = re.sub(r"^\s*ONLY\s+", "", raw_tail.strip(), count=1, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", cleaned, flags=re.IGNORECASE)
     targets: list[str] = []
-    for chunk in split_top_level_commas(cleaned):
-        stripped_chunk = re.sub(r"^\s*ONLY\s+", "", chunk.strip(), count=1, flags=re.IGNORECASE)
-        stripped_chunk = re.sub(r"\s+\b(?:CASCADE|RESTRICT)\b\s*$", "", stripped_chunk, flags=re.IGNORECASE).strip()
+    for chunk in split_top_level_commas(raw_tail.strip()):
+        stripped_chunk = _strip_drop_options(chunk)
         m = QUAL_IDENT_ITEM_RE.match(stripped_chunk)
         if m:
             targets.append(m.group(1))
@@ -445,6 +450,9 @@ def audit_path(target: Path) -> list[str]:
 
 
 def run_self_test() -> int:
+    assert parse_drop_table_targets("ONLY public.recreated_only CASCADE") == ["public.recreated_only"]
+    assert parse_drop_table_targets("public. cascade") == ["public. cascade"]
+
     clean_sql = """
     /* outer comment /* nested comment */ still outer */
     CREATE OR REPLACE FUNCTION public.touch_updated_at() RETURNS trigger AS $fn$
@@ -459,6 +467,9 @@ def run_self_test() -> int:
     CREATE TABLE public.temp_stage_a (id int);
     CREATE TABLE public.temp_stage_b (id int);
     DROP TABLE IF EXISTS public.temp_stage_a, public.temp_stage_b CASCADE;
+
+    CREATE TABLE public.cascade (id int);
+    DROP TABLE public. cascade;
 
     CREATE TABLE IF NOT EXISTS public.approval_queue (
       id uuid PRIMARY KEY,
@@ -493,7 +504,7 @@ def run_self_test() -> int:
         "CREATE TABLE public.recreated_only (id uuid PRIMARY KEY);\n"
         "ALTER TABLE public.recreated_only ENABLE ROW LEVEL SECURITY;\n"
         "DROP TABLE ONLY public.recreated_only;\n"
-        "CREATE TABLE public.recreated_only (id uuid PRIMARY KEY);\n"
+        "CREATE TABLE IF NOT EXISTS public.recreated_only (id uuid PRIMARY KEY);\n"
         "CREATE POLICY notes_update_own ON public.notes FOR UPDATE USING (note <> 'WITH CHECK (false)');\n"
         "CREATE POLICY notes_insert_nested ON public.notes FOR INSERT TO authenticated WITH CHECK ((true));\n"
         "CREATE POLICY notes_insert_multi_role ON public.notes FOR INSERT TO service_role, authenticated WITH CHECK (true);\n"

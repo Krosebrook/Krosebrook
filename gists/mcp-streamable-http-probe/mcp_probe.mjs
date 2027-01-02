@@ -96,6 +96,7 @@ export async function probeMcpEndpoint(
     requireAuthRejection = false,
     healthUrl = null,
     protocolVersion = '2025-11-25',
+    pongTimeoutMs = 1_000,
   } = options;
 
   let healthOk = null;
@@ -143,15 +144,31 @@ export async function probeMcpEndpoint(
   }
 
   const sendPong = async (pingId, extraSessionId = null) => {
-    const pongHeaders = { ...headers };
+    const pongHeaders = {
+      ...headers,
+      'MCP-Protocol-Version': headers['MCP-Protocol-Version'] ?? protocolVersion,
+    };
     if (extraSessionId && !pongHeaders['mcp-session-id']) {
       pongHeaders['mcp-session-id'] = extraSessionId;
     }
-    await fetch(endpointUrl, {
-      method: 'POST',
-      headers: pongHeaders,
-      body: JSON.stringify({ jsonrpc: '2.0', id: pingId, result: {} }),
-    }).catch(() => {});
+    let pongRes;
+    try {
+      pongRes = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: pongHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: pingId, result: {} }),
+        signal: AbortSignal.timeout(pongTimeoutMs),
+      });
+    } catch (err) {
+      // If the server delays acknowledging the pong POST, abort after pongTimeoutMs and resume SSE parsing.
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        return;
+      }
+      throw err;
+    }
+    if (!pongRes.ok) {
+      throw new Error(`MCP ping response failed (${pongRes.status})`);
+    }
   };
 
   const initId = 1;
@@ -231,6 +248,7 @@ async function runSelfTest() {
   let sawInitializedNotification = false;
   let sawProtocolHeader = false;
   let sawPingReply = false;
+  let sawPingProtocolHeader = false;
   const openSseSockets = new Set();
 
   // Direct unit checks on SSE boundary splitting across homogeneous and mixed delimiters
@@ -254,7 +272,7 @@ async function runSelfTest() {
       return;
     }
 
-    const useKeepAliveSse = req.url === '/mcp-sse';
+    const useKeepAliveSse = req.url?.startsWith('/mcp-sse');
     let raw = '';
     req.on('data', (c) => {
       raw += c;
@@ -262,7 +280,20 @@ async function runSelfTest() {
     req.on('end', () => {
       const msg = JSON.parse(raw);
       if (msg.id === 99 && msg.result && !msg.method) {
+        if (req.url === '/mcp-sse-bad-pong') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Pong rejected' }));
+          return;
+        }
+        if (req.url === '/mcp-sse-slow-pong') {
+          openSseSockets.add(res);
+          req.on('close', () => openSseSockets.delete(res));
+          return;
+        }
         sawPingReply = true;
+        if (req.headers['mcp-protocol-version'] === '2025-11-25') {
+          sawPingProtocolHeader = true;
+        }
         res.writeHead(202);
         res.end();
         return;
@@ -365,8 +396,22 @@ async function runSelfTest() {
     assert.equal(sseOut.toolCount, 2);
     assert.deepEqual(sseOut.tools, ['health_check', 'audit_repo']);
     assert.equal(sawPingReply, true);
+    assert.equal(sawPingProtocolHeader, true);
 
-    console.log('mcp_probe self-test passed (JSON + mixed-newline SSE + ping/pong + 401 gate):', JSON.stringify(jsonOut));
+    // Delayed pong ack must abort at pongTimeoutMs and still parse the buffered RPC response
+    const slowPongOut = await probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-sse-slow-pong`, 'test-token', {
+      pongTimeoutMs: 100,
+    });
+    assert.equal(slowPongOut.transport, 'sse');
+    assert.equal(slowPongOut.toolCount, 2);
+
+    // Non-OK pong response must fail the probe instead of being silently ignored
+    await assert.rejects(
+      () => probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-sse-bad-pong`, 'test-token'),
+      /MCP ping response failed \(500\)/
+    );
+
+    console.log('mcp_probe self-test passed (JSON + mixed-newline SSE + ping/pong header/timeout/error + 401 gate):', JSON.stringify(jsonOut));
   } finally {
     for (const s of openSseSockets) {
       s.end();

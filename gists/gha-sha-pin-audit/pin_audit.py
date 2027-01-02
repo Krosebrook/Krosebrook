@@ -14,17 +14,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-YAML_NODE_PROPS_RE = r"(?:(?:&[^\s#,}\]]+|![^\s#,}\]]+)[ \t]+)*"
 USES_SAME_LINE_RE = re.compile(
-    rf"^[ \t]*(?:-[ \t]*)?uses[ \t]*:[ \t]*{YAML_NODE_PROPS_RE}([^#\r\n\s,}}\]]+)",
-    re.MULTILINE,
+    r"""^[ \t]*(?:-[ \t]*)?(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:(?:&[^\s#]+|![^\s#]+)[ \t]+)*("[^"\r\n]*"|'[^'\r\n]*'|[^#\r\n\s]+)"""
 )
-USES_FLOW_RE = re.compile(
-    rf"[{{,][ \t]*(?:uses|['\"]uses['\"])[ \t]*:[ \t]*{YAML_NODE_PROPS_RE}(['\"]?[^#\r\n\s,}}\]]+['\"]?)",
+FLOW_USES_KEY_RE = re.compile(
+    r"""^(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:(?:&[^\s#,}\]]+|![^\s#,}\]]+)[ \t]+)*"""
 )
-RUN_LINE_RE = re.compile(r"^[ \t]*(?:-[ \t]*)?run[ \t]*:")
+RUN_LINE_RE = re.compile(r"""^[ \t]*(?:-[ \t]*)?(?:run|"run"|'run')[ \t]*:""")
 USES_NEXT_LINE_RE = re.compile(
-    rf"^([ \t]*)(-[ \t]*)?uses[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+){YAML_NODE_PROPS_RE}(['\"]?(?:docker://[^\s#]+|[^\s#:]+)['\"]?)[ \t]*(?:#[^\n]*)?$",
+    r"""^([ \t]*)(-[ \t]*)?(?:uses|"uses"|'uses')[ \t]*:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*\n)*([ \t]+)(?:(?:&[^\s#]+|![^\s#]+)[ \t]+)*("[^"\r\n]*"|'[^'\r\n]*'|(?:docker://[^\s#]+|[^\s#:]+))[ \t]*(?:#[^\n]*)?$""",
     re.MULTILINE,
 )
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
@@ -38,7 +36,7 @@ WRITE_ALL_NEXT_LINE_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 BLOCK_SCALAR_OPEN_RE = re.compile(
-    r"^([ \t]*)(-[ \t]*)?([A-Za-z0-9_-]+)[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$"
+    r"""^([ \t]*)(-[ \t]*)?(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([A-Za-z0-9_-]+))[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$"""
 )
 
 
@@ -78,7 +76,7 @@ def strip_comments_and_block_scalars(text: str) -> tuple[str, list[tuple[str, in
         if bmatch:
             lead = bmatch.group(1)
             dash = bmatch.group(2) or ""
-            key = bmatch.group(3)
+            key = bmatch.group(3) or bmatch.group(4) or bmatch.group(5)
             # In YAML compact list-item mappings (`- run: |`), sibling keys sit at the key column after `- `.
             block_indent = len(lead) + len(dash)
             block_key = key
@@ -94,6 +92,113 @@ def strip_comments_and_block_scalars(text: str) -> tuple[str, list[tuple[str, in
 
     flush_folded_block()
     return "\n".join(out_lines), folded_scalars
+
+
+def _extract_flow_uses(line: str, start_depth: int) -> tuple[list[str], int]:
+    """Extract `uses` values inside YAML flow mappings on a single line while tracking flow depth."""
+    refs: list[str] = []
+    depth = start_depth
+    at_entry_start = start_depth > 0
+    i = 0
+    n = len(line)
+
+    while i < n:
+        ch = line[i]
+        if ch in (" ", "\t"):
+            i += 1
+            continue
+
+        # YAML inline comment starts at '#' when at line start or preceded by whitespace
+        if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+            break
+
+        if depth > 0 and at_entry_start:
+            kmatch = FLOW_USES_KEY_RE.match(line[i:])
+            if kmatch:
+                i += kmatch.end()
+                if i < n and line[i] == '"':
+                    j = i + 1
+                    while j < n:
+                        if line[j] == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if line[j] == '"':
+                            j += 1
+                            break
+                        j += 1
+                    refs.append(line[i:j])
+                    i = j
+                elif i < n and line[i] == "'":
+                    j = i + 1
+                    while j < n:
+                        if line[j] == "'" and j + 1 < n and line[j + 1] == "'":
+                            j += 2
+                            continue
+                        if line[j] == "'":
+                            j += 1
+                            break
+                        j += 1
+                    refs.append(line[i:j])
+                    i = j
+                else:
+                    j = i
+                    while j < n and line[j] not in (" ", "\t", ",", "}", "]", "#"):
+                        j += 1
+                    if j > i:
+                        refs.append(line[i:j])
+                        i = j
+                at_entry_start = False
+                continue
+
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if line[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if line[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            i = j
+            at_entry_start = False
+            continue
+
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if line[j] == "'" and j + 1 < n and line[j + 1] == "'":
+                    j += 2
+                    continue
+                if line[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            i = j
+            at_entry_start = False
+            continue
+
+        if ch in ("{", "["):
+            depth += 1
+            at_entry_start = ch == "{"
+            i += 1
+            continue
+
+        if ch in ("}", "]"):
+            depth = max(0, depth - 1)
+            at_entry_start = False
+            i += 1
+            continue
+
+        if ch == "," and depth > 0:
+            at_entry_start = True
+            i += 1
+            continue
+
+        at_entry_start = False
+        i += 1
+
+    return refs, depth
 
 
 def _check_action_ref(ref_raw: str, line_no: int, label: str, out: list[tuple[int, str]]) -> None:
@@ -133,15 +238,18 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
         elif key == "uses":
             _check_action_ref(val, line_no, label, numbered_findings)
 
-    for match in USES_SAME_LINE_RE.finditer(cleaned):
-        line = cleaned.count("\n", 0, match.start()) + 1
-        _check_action_ref(match.group(1), line, label, numbered_findings)
-
+    flow_depth = 0
     for line_no, raw_line in enumerate(cleaned.splitlines(), start=1):
-        if RUN_LINE_RE.match(raw_line):
-            continue
-        for match in USES_FLOW_RE.finditer(raw_line):
-            _check_action_ref(match.group(1), line_no, label, numbered_findings)
+        if flow_depth == 0:
+            same_line_match = USES_SAME_LINE_RE.match(raw_line)
+            if same_line_match:
+                _check_action_ref(same_line_match.group(1), line_no, label, numbered_findings)
+                continue
+            if RUN_LINE_RE.match(raw_line):
+                continue
+        flow_refs, flow_depth = _extract_flow_uses(raw_line, flow_depth)
+        for ref_raw in flow_refs:
+            _check_action_ref(ref_raw, line_no, label, numbered_findings)
 
     for match in USES_NEXT_LINE_RE.finditer(cleaned):
         key_indent = len(match.group(1)) + len(match.group(2) or "")
@@ -180,8 +288,13 @@ def run_self_test() -> int:
         "      - uses:\n"
         "          &pinned_checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         "      - {uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020}\n"
-        "      - run: |\n"
-        "          echo 'permissions: write-all inside block scalar must not trigger'\n"
+        "      - {\n"
+        "          name: multiline-flow-pinned,\n"
+        "          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1}\n"
+        "      - name: 'Example {uses: actions/checkout@v4}'\n"
+        "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # {uses: actions/checkout@v4}\n"
+        '      - "run": |\n'
+        "          echo 'permissions: write-all inside quoted-key block scalar must not trigger'\n"
     )
     dirty_yml = (
         "name: ci\n"
@@ -208,7 +321,19 @@ def run_self_test() -> int:
         "        uses: actions/checkout@v4\n"
         "      - uses:\n"
         "          &unpinned_node actions/setup-node@v4\n"
-        "      - {name: flow, uses: actions/cache@v4}\n"
+        '      - {name: flow, "uses": actions/cache@v4}\n'
+    )
+    mutable_suffix_yml = (
+        "name: ci\n"
+        "on: [push]\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,mutable\n"
+        '      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1,mutable"\n'
     )
     for raw_val in ("write-all", '"write-all"', "'write-all'", ">-\n  write-all", "\n  write-all"):
         wf = (
@@ -235,6 +360,9 @@ def run_self_test() -> int:
     assert any(":L12:" in h and "actions/setup-node@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
     assert any(":L14:" in h and "actions/cache@v4" in h for h in sibling_hits), f"Unexpected: {sibling_hits}"
 
+    mutable_hits = audit_workflow_text(mutable_suffix_yml, "mutable.yml")
+    assert len(mutable_hits) == 2, f"Expected 2 findings for comma-suffixed mutable refs, got {mutable_hits}"
+
     flow_inline_yml = (
         "name: ci\n"
         "on: [push]\n"
@@ -252,7 +380,7 @@ def run_self_test() -> int:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+anchored+flow=4, write-all=5 forms)")
+    print("pin_audit self-test passed (clean=0, dirty=2 exact line, sibling+anchored+flow+mutable=6, write-all=5 forms)")
     return 0
 
 
