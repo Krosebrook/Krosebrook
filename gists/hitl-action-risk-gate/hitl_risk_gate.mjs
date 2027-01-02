@@ -42,7 +42,7 @@ export function normalizeSigningSecret(secret) {
 }
 
 function resolveDefaultSigningSecret(envSecret = process.env.HITL_SIGNING_SECRET) {
-  if (envSecret === undefined) {
+  if (envSecret === undefined || String(envSecret).trim() === '') {
     return crypto.randomBytes(32);
   }
   return normalizeSigningSecret(envSecret);
@@ -69,7 +69,7 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   activeStack.add(value);
   try {
     if (Array.isArray(value)) {
-      return `[${Array.from(value, (item) => (item === undefined ? 'null' : canonicalizeValue(item, activeStack))).join(',')}]`;
+      return `[${Array.from(value, (item) => canonicalizeValue(item, activeStack)).join(',')}]`;
     }
     const keys = Object.keys(value)
       .filter((k) => value[k] !== undefined)
@@ -285,7 +285,10 @@ function runSelfTest() {
   const fixedNow = Date.parse('2026-12-30T18:00:00.000Z');
   const consumed = new Map([['expired-prior-receipt', fixedNow - 1]]);
 
+  assert.equal(resolveDefaultSigningSecret('').byteLength, 32);
+  assert.equal(resolveDefaultSigningSecret('   ').byteLength, 32);
   assert.throws(() => resolveDefaultSigningSecret('too-short'), /at least 16 bytes/);
+  assert.throws(() => normalizeSigningSecret(''), /at least 16 bytes/);
   assert.throws(
     () => evaluateToolAction({ toolName: 'send_email', args: {}, signingSecret: 'short' }),
     /at least 16 bytes/
@@ -487,7 +490,7 @@ function runSelfTest() {
   );
   assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), false, 'Expired Set receipt must be evicted');
 
-  console.log('hitl_risk_gate self-test passed (44 assertions)');
+  console.log('hitl_risk_gate self-test passed (47 assertions)');
 }
 
 const isDirectRun =

@@ -458,7 +458,11 @@ def run_self_test() -> int:
 
     CREATE TABLE public.temp_stage_a (id int);
     CREATE TABLE public.temp_stage_b (id int);
-    DROP TABLE IF EXISTS ONLY public.temp_stage_a, ONLY public.temp_stage_b CASCADE;
+    DROP TABLE IF EXISTS public.temp_stage_a, public.temp_stage_b CASCADE;
+
+    CREATE TABLE public.temp_only_a (id int);
+    CREATE TABLE public.temp_only_b (id int);
+    DROP TABLE IF EXISTS ONLY public.temp_only_a, ONLY public.temp_only_b CASCADE;
 
     CREATE TABLE public.cascade (id int);
     DROP TABLE public. cascade;

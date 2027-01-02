@@ -47,9 +47,13 @@ async function parseMcpBody(res, expectedId, onServerPing = null) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let streamFinished = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
+      if (done) {
+        streamFinished = true;
+      }
       if (value) {
         buffer += decoder.decode(value, { stream: !done });
       } else if (done) {
@@ -67,7 +71,6 @@ async function parseMcpBody(res, expectedId, onServerPing = null) {
           continue;
         }
         if (isExpectedRpcResponse(parsed, expectedId)) {
-          await reader.cancel().catch(() => {});
           return { transport: 'sse', message: parsed };
         }
       }
@@ -83,6 +86,9 @@ async function parseMcpBody(res, expectedId, onServerPing = null) {
       }
     }
   } finally {
+    if (!streamFinished) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }
@@ -104,8 +110,10 @@ export async function probeMcpEndpoint(
     const healthRes = await fetch(healthUrl, { method: 'GET' });
     healthOk = healthRes.ok;
     if (!healthRes.ok) {
+      await healthRes.body?.cancel?.().catch(() => {});
       throw new Error(`Health check failed (${healthRes.status}) at ${healthUrl}`);
     }
+    await healthRes.body?.cancel?.().catch(() => {});
   }
 
   let authRejectedUnauthenticated = null;
@@ -127,6 +135,7 @@ export async function probeMcpEndpoint(
         },
       }),
     });
+    await unauthRes.body?.cancel?.().catch(() => {});
     authRejectedUnauthenticated = unauthRes.status === 401 || unauthRes.status === 403;
     if (!authRejectedUnauthenticated) {
       throw new Error(
@@ -165,6 +174,7 @@ export async function probeMcpEndpoint(
       }
       throw err;
     }
+    await pongRes.body?.cancel?.().catch(() => {});
     if (!pongRes.ok) {
       throw new Error(`MCP ping response failed (${pongRes.status})`);
     }
@@ -213,6 +223,7 @@ export async function probeMcpEndpoint(
     headers,
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
   });
+  await notifyRes.body?.cancel?.().catch(() => {});
   if (!notifyRes.ok && notifyRes.status !== 202 && notifyRes.status !== 204) {
     throw new Error(`MCP notifications/initialized failed (${notifyRes.status})`);
   }
@@ -246,8 +257,8 @@ export async function probeMcpEndpoint(
 async function runSelfTest() {
   let sawInitializedNotification = false;
   let sawProtocolHeader = false;
-  let sawPingReply = false;
   let sawInitPingProtocolHeader = false;
+  let sawListPingProtocolHeader = false;
   const openSockets = new Set();
 
   // Direct unit checks on SSE boundary splitting across homogeneous and mixed delimiters
@@ -281,10 +292,12 @@ async function runSelfTest() {
     });
     req.on('end', () => {
       const msg = JSON.parse(raw);
-      if (msg.id === 99 && msg.result && !msg.method) {
-        sawPingReply = true;
-        if (req.headers['mcp-protocol-version'] === '2025-11-25') {
+      if ((msg.id === 99 || msg.id === 100) && msg.result && !msg.method) {
+        if (msg.id === 99 && req.headers['mcp-protocol-version'] === '2025-11-25') {
           sawInitPingProtocolHeader = true;
+        }
+        if (msg.id === 100 && req.headers['mcp-protocol-version'] === '2025-11-25') {
+          sawListPingProtocolHeader = true;
         }
         if (rejectPong) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -308,14 +321,14 @@ async function runSelfTest() {
         return;
       }
 
-      const sendPayload = (obj, extraHeaders = {}) => {
+      const sendPayload = (obj, pingId, extraHeaders = {}) => {
         if (useKeepAliveSse || stallPong || rejectPong) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             Connection: 'keep-alive',
             ...extraHeaders,
           });
-          const serverPing = { jsonrpc: '2.0', id: 99, method: 'ping', params: {} };
+          const serverPing = { jsonrpc: '2.0', id: pingId, method: 'ping', params: {} };
           const serverNotice = { jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info' } };
           res.write(`: cr-delimited comment\rdata: ${JSON.stringify(serverPing)}\r\r`);
           res.write(`event: message\ndata: ${JSON.stringify(serverNotice)}\n\r\n`);
@@ -342,6 +355,7 @@ async function runSelfTest() {
               capabilities: { tools: {} },
             },
           },
+          99,
           { 'mcp-session-id': 'sess-self-test-01' }
         );
         return;
@@ -356,11 +370,14 @@ async function runSelfTest() {
           res.end(JSON.stringify({ error: 'Missing session or protocol header' }));
           return;
         }
-        sendPayload({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: { tools: [{ name: 'health_check' }, { name: 'audit_repo' }] },
-        });
+        sendPayload(
+          {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { tools: [{ name: 'health_check' }, { name: 'audit_repo' }] },
+          },
+          100
+        );
         return;
       }
 
@@ -396,8 +413,8 @@ async function runSelfTest() {
     assert.equal(sseOut.transport, 'sse');
     assert.equal(sseOut.toolCount, 2);
     assert.deepEqual(sseOut.tools, ['health_check', 'audit_repo']);
-    assert.equal(sawPingReply, true);
     assert.equal(sawInitPingProtocolHeader, true);
+    assert.equal(sawListPingProtocolHeader, true);
 
     // Delayed pong acknowledgement aborts cleanly at deadline and consumes buffered SSE frames
     const stalledOut = await probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-stall-pong`, 'test-token', {
@@ -405,7 +422,7 @@ async function runSelfTest() {
     });
     assert.equal(stalledOut.toolCount, 2);
 
-    // Explicit non-2xx pong rejection surfaces an error
+    // Explicit non-2xx pong rejection cancels the open SSE reader cleanly without hanging sockets
     await assert.rejects(
       () => probeMcpEndpoint(`http://127.0.0.1:${port}/mcp-reject-pong`, 'test-token'),
       /MCP ping response failed \(400\)/
@@ -416,7 +433,8 @@ async function runSelfTest() {
     for (const s of openSockets) {
       s.end();
     }
-    server.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
   }
 }
 

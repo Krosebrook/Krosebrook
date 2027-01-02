@@ -15,60 +15,10 @@ import tempfile
 from pathlib import Path
 
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-fA-F]{40}$")
-BLOCK_SCALAR_OPEN_RE = re.compile(
-    r"""^([ \t]*)(-[ \t]+)?("[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9_.-]+)[ \t]*:[ \t]*(?:(?:&[^\s#,\}\]]+|![^\s#,\}\]]+)[ \t]+)*([|>][0-9+-]*)[ \t]*$"""
-)
-KEY_COLON_RE = re.compile(
-    r"""^("[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9_.-]+)[ \t]*:(?=[ \t\{\[\}\],"']|$)"""
-)
-NODE_PROP_RE = re.compile(r"^(?:&[^\s#,\}\]]+|![^\s#,\}\]]+)(?=[ \t]|$)")
-
-
-def strip_yaml_comment(line: str) -> str:
-    """Remove trailing unquoted YAML comments (`# ...` at BOL or preceded by whitespace)."""
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if in_single:
-            if ch == "'" and i + 1 < n and line[i + 1] == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
-            return line[:i].rstrip(" \t")
-        i += 1
-    return line.rstrip(" \t")
-
-
-def unquote_yaml_scalar(token: str) -> str:
-    t = token.strip()
-    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
-        return t[1:-1].replace("''", "'")
-    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
-        return t[1:-1]
-    return t
+NODE_PROP_RE = re.compile(r"^(?:&[^\s#,\}\]\[\{]+|![^\s#,\}\]\[\{]+)(?=[ \t\n,\}\]\[\{]|$)")
+BLOCK_SCALAR_HEADER_RE = re.compile(r"^([|>][0-9+-]*)[ \t]*(?:#[^\n]*)?(?=\n|$)")
+PLAIN_KEY_COLON_RE = re.compile(r"^([A-Za-z0-9_.-]+)[ \t]*:(?=[ \t\n]|$)")
+FLOW_PLAIN_KEY_COLON_RE = re.compile(r"^([A-Za-z0-9_.-]+)[ \t]*:(?=[ \t\n,\}\]\[\{]|$)")
 
 
 def strip_leading_node_props(s: str) -> str:
@@ -81,133 +31,228 @@ def strip_leading_node_props(s: str) -> str:
     return rest
 
 
-def read_yaml_scalar_token(line: str, start: int) -> tuple[str, int]:
-    """Read a single quoted or plain scalar token stopping at flow indicators or whitespace."""
-    n = len(line)
-    i = start
-    if i >= n:
-        return "", i
-    ch = line[i]
-    if ch == "'":
-        i += 1
-        while i < n:
-            if line[i] == "'" and i + 1 < n and line[i + 1] == "'":
-                i += 2
-                continue
-            if line[i] == "'":
-                i += 1
-                break
-            i += 1
-        return line[start:i], i
-    if ch == '"':
-        i += 1
-        while i < n:
-            if line[i] == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if line[i] == '"':
-                i += 1
-                break
-            i += 1
-        return line[start:i], i
-    while i < n and line[i] not in (" ", "\t", ",", "}", "]"):
-        i += 1
-    return line[start:i], i
+class _YamlWorkflowScanner:
+    def __init__(self, text: str) -> None:
+        normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        self.text = normalized
+        self.n = len(normalized)
+        self.pos = 0
+        self.line = 1
+        self.col = 0
 
+    def peek(self, offset: int = 0) -> str:
+        idx = self.pos + offset
+        return self.text[idx] if 0 <= idx < self.n else ""
 
-def has_unquoted_mapping_colon(s: str) -> bool:
-    """Return True if `s` has a YAML mapping `:` outside quotes (followed by space/tab or EOL)."""
-    in_s = False
-    in_d = False
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if in_s:
-            if ch == "'" and i + 1 < n and s[i + 1] == "'":
-                i += 2
+    def advance(self, count: int = 1) -> None:
+        for _ in range(count):
+            if self.pos < self.n:
+                if self.text[self.pos] == "\n":
+                    self.line += 1
+                    self.col = 0
+                else:
+                    self.col += 1
+                self.pos += 1
+
+    def skip_hspace(self) -> None:
+        while self.peek() in (" ", "\t"):
+            self.advance()
+
+    def skip_comment(self) -> None:
+        if self.peek() == "#" and (self.pos == 0 or self.text[self.pos - 1] in (" ", "\t", "\n")):
+            while self.pos < self.n and self.peek() != "\n":
+                self.advance()
+
+    def skip_hspace_and_comment(self) -> None:
+        self.skip_hspace()
+        self.skip_comment()
+
+    def skip_ws_and_comments(self) -> None:
+        while self.pos < self.n:
+            ch = self.peek()
+            if ch in (" ", "\t", "\n"):
+                self.advance()
+            elif ch == "#" and (self.pos == 0 or self.text[self.pos - 1] in (" ", "\t", "\n")):
+                self.skip_comment()
+            else:
+                break
+
+    def skip_inline_node_props(self) -> None:
+        while self.pos < self.n:
+            self.skip_hspace()
+            m = NODE_PROP_RE.match(self.text[self.pos :])
+            if not m:
+                break
+            self.advance(m.end())
+
+    def skip_flow_node_props(self) -> None:
+        while self.pos < self.n:
+            self.skip_ws_and_comments()
+            m = NODE_PROP_RE.match(self.text[self.pos :])
+            if not m:
+                break
+            self.advance(m.end())
+
+    def read_quoted_scalar(self) -> str:
+        quote = self.peek()
+        self.advance()
+        chars: list[str] = []
+        while self.pos < self.n:
+            ch = self.peek()
+            if quote == "'":
+                if ch == "'" and self.peek(1) == "'":
+                    chars.append("'")
+                    self.advance(2)
+                    continue
+                if ch == "'":
+                    self.advance()
+                    break
+                chars.append(ch)
+                self.advance()
+            else:
+                if ch == "\\" and self.pos + 1 < self.n:
+                    nxt = self.peek(1)
+                    if nxt == "\n":
+                        self.advance(2)
+                        self.skip_hspace()
+                    else:
+                        chars.append(nxt)
+                        self.advance(2)
+                    continue
+                if ch == '"':
+                    self.advance()
+                    break
+                chars.append(ch)
+                self.advance()
+        return "".join(chars)
+
+    def read_rest_of_block_line(self) -> str:
+        start = self.pos
+        in_s = False
+        in_d = False
+        while self.pos < self.n and self.peek() != "\n":
+            ch = self.peek()
+            if in_s:
+                if ch == "'" and self.peek(1) == "'":
+                    self.advance(2)
+                    continue
+                if ch == "'":
+                    in_s = False
+                self.advance()
+                continue
+            if in_d:
+                if ch == "\\" and self.pos + 1 < self.n and self.peek(1) != "\n":
+                    self.advance(2)
+                    continue
+                if ch == '"':
+                    in_d = False
+                self.advance()
                 continue
             if ch == "'":
-                in_s = False
-            i += 1
-            continue
-        if in_d:
-            if ch == "\\" and i + 1 < n:
-                i += 2
+                in_s = True
+                self.advance()
                 continue
             if ch == '"':
-                in_d = False
-            i += 1
-            continue
-        if ch == "'":
-            in_s = True
-        elif ch == '"':
-            in_d = True
-        elif ch == ":" and (i + 1 == n or s[i + 1] in (" ", "\t")):
-            return True
-        i += 1
-    return False
-
-
-def strip_comments_and_block_scalars(text: str) -> tuple[list[str], list[tuple[str, int, str]], bool]:
-    """Strip comments and block scalars while capturing folded permissions/uses values."""
-    out_lines: list[str] = []
-    block_indent: int | None = None
-    block_key: str | None = None
-    block_start_line: int = 0
-    block_values: list[str] = []
-    folded_scalars: list[tuple[str, int, str]] = []
-    saw_top_level_permissions = False
-
-    def flush_folded_block() -> None:
-        nonlocal block_key, block_values
-        if block_key in ("permissions", "uses"):
-            joined = strip_leading_node_props(" ".join(block_values).strip())
-            folded_scalars.append((block_key, block_start_line, joined))
-        block_key = None
-        block_values = []
-
-    for idx, raw_line in enumerate(text.splitlines(), start=1):
-        no_comment = strip_yaml_comment(raw_line)
-        stripped = no_comment.lstrip(" \t")
-        if not stripped:
-            out_lines.append("")
-            continue
-
-        indent = len(no_comment) - len(stripped)
-        if block_indent is not None:
-            if indent > block_indent:
-                if block_key in ("permissions", "uses"):
-                    block_values.append(stripped.strip())
-                out_lines.append("")
+                in_d = True
+                self.advance()
                 continue
-            flush_folded_block()
-            block_indent = None
+            if ch == "#" and (self.pos == 0 or self.text[self.pos - 1] in (" ", "\t", "\n")):
+                end_val = self.pos
+                self.skip_comment()
+                return self.text[start:end_val].strip(" \t")
+            self.advance()
+        return self.text[start : self.pos].strip(" \t")
 
-        bmatch = BLOCK_SCALAR_OPEN_RE.match(no_comment)
-        if bmatch:
-            lead = bmatch.group(1)
-            dash = bmatch.group(2) or ""
-            unquoted_key = unquote_yaml_scalar(bmatch.group(3)).lower()
-            # In YAML compact list-item mappings (`- run: |`), sibling keys sit at the key column after `- `.
-            block_indent = len(lead) + len(dash)
-            block_key = unquoted_key
-            block_start_line = idx
-            block_values = []
-            if unquoted_key == "permissions" and block_indent == 0:
-                saw_top_level_permissions = True
-            out_lines.append("")
-            continue
+    def try_read_mapping_key(self, in_flow: bool) -> tuple[str, int] | None:
+        saved = (self.pos, self.line, self.col)
+        if self.peek() in ("'", '"'):
+            key_line = self.line
+            key_str = self.read_quoted_scalar()
+            if in_flow:
+                self.skip_ws_and_comments()
+                colon_ok = self.peek() == ":"
+            else:
+                self.skip_hspace()
+                colon_ok = self.peek() == ":" and self.peek(1) in (" ", "\t", "\n", "")
+            if colon_ok:
+                self.advance()
+                return key_str, key_line
+            self.pos, self.line, self.col = saved
+            return None
 
-        out_lines.append(no_comment)
+        pat = FLOW_PLAIN_KEY_COLON_RE if in_flow else PLAIN_KEY_COLON_RE
+        m = pat.match(self.text[self.pos :])
+        if m:
+            key_line = self.line
+            key_str = m.group(1)
+            self.advance(m.end())
+            return key_str, key_line
+        return None
 
-    if block_indent is not None:
-        flush_folded_block()
-    return out_lines, folded_scalars, saw_top_level_permissions
+    def read_block_scalar_body(self, block_indent: int) -> str:
+        while self.pos < self.n and self.peek() != "\n":
+            self.advance()
+        if self.peek() == "\n":
+            self.advance()
+
+        lines: list[str] = []
+        while self.pos < self.n:
+            l_pos, l_line, l_col = self.pos, self.line, self.col
+            self.skip_hspace()
+            ch = self.peek()
+            if ch in ("\n", ""):
+                if ch == "\n":
+                    self.advance()
+                continue
+            if self.col <= block_indent:
+                self.pos, self.line, self.col = l_pos, l_line, l_col
+                break
+            c_start = self.pos
+            while self.pos < self.n and self.peek() != "\n":
+                self.advance()
+            lines.append(self.text[c_start : self.pos].strip(" \t"))
+            if self.peek() == "\n":
+                self.advance()
+        return " ".join(part for part in lines if part).strip()
+
+    def read_flow_scalar_value(self) -> str:
+        if self.peek() in ("'", '"'):
+            val = self.read_quoted_scalar()
+            extra: list[str] = []
+            while self.pos < self.n:
+                self.skip_ws_and_comments()
+                if self.peek() in ("", ",", "}", "]"):
+                    break
+                if self.peek() in ("'", '"'):
+                    extra.append(self.read_quoted_scalar())
+                else:
+                    t_start = self.pos
+                    while self.pos < self.n and self.peek() not in (" ", "\t", "\n", ",", "}", "]", "{", "["):
+                        if self.peek() == "#" and self.text[self.pos - 1] in (" ", "\t", "\n"):
+                            break
+                        self.advance()
+                    if self.pos == t_start:
+                        extra.append(self.peek())
+                        break
+                    extra.append(self.text[t_start : self.pos])
+            return val if not extra else f"{val} {' '.join(extra)}"
+
+        parts: list[str] = []
+        while self.pos < self.n:
+            self.skip_ws_and_comments()
+            if self.peek() in ("", ",", "}", "]", "{", "["):
+                break
+            t_start = self.pos
+            while self.pos < self.n and self.peek() not in (" ", "\t", "\n", ",", "}", "]", "{", "["):
+                if self.peek() == "#" and self.text[self.pos - 1] in (" ", "\t", "\n"):
+                    break
+                self.advance()
+            parts.append(self.text[t_start : self.pos])
+        return " ".join(parts)
 
 
-def _check_action_ref(ref_raw: str, line_no: int, label: str, out: list[tuple[int, str]]) -> None:
-    cleaned_ref = unquote_yaml_scalar(strip_leading_node_props(ref_raw))
+def _check_action_ref(ref_str: str, line_no: int, label: str, out: list[tuple[int, str]]) -> None:
+    cleaned_ref = strip_leading_node_props(ref_str).strip(" \t")
     if cleaned_ref.startswith("./") or cleaned_ref.startswith("docker://"):
         return
     if not cleaned_ref or not SHA_PIN_RE.match(cleaned_ref):
@@ -215,160 +260,254 @@ def _check_action_ref(ref_raw: str, line_no: int, label: str, out: list[tuple[in
 
 
 def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
-    text = text.lstrip("\ufeff")
+    sc = _YamlWorkflowScanner(text)
+    flow_stack: list[dict[str, object]] = []
+    saw_any_root_token = False
+    saw_top_level_permissions = False
+    pending_block_key: tuple[str, int, int] | None = None
     numbered_findings: list[tuple[int, str]] = []
-    cleaned_lines, folded_scalars, saw_top_level_permissions = strip_comments_and_block_scalars(text)
 
-    for key, line_no, val in folded_scalars:
-        if key == "permissions":
-            if unquote_yaml_scalar(val).lower() == "write-all":
-                numbered_findings.append(
-                    (line_no, f"{label}:L{line_no}: overly broad 'permissions: write-all' is prohibited")
-                )
-        elif key == "uses":
-            _check_action_ref(val, line_no, label, numbered_findings)
-
-    pending_key: tuple[str, int, int] | None = None
-
-    for idx, line in enumerate(cleaned_lines, start=1):
-        stripped = line.lstrip(" \t")
-        if not stripped:
-            continue
-        indent = len(line) - len(stripped)
-
-        if pending_key is not None:
-            pkey, pline, pindent = pending_key
-            pending_key = None
-            if indent > pindent:
-                val_rest = strip_leading_node_props(stripped)
-                if not val_rest:
-                    if pkey == "uses":
-                        _check_action_ref("", pline, label, numbered_findings)
-                    continue
-                if val_rest.startswith(("{", "[", "- ")):
-                    if pkey == "uses":
-                        _check_action_ref(val_rest, pline, label, numbered_findings)
-                    # Fall through to scan flow/sequence content on this line
-                elif has_unquoted_mapping_colon(val_rest):
-                    if pkey == "uses":
-                        _check_action_ref(val_rest, pline, label, numbered_findings)
-                    # Fall through so mapping entries under `permissions:` are scanned normally
-                else:
-                    tok, tail_idx = read_yaml_scalar_token(val_rest, 0)
-                    trailing = val_rest[tail_idx:].strip()
-                    if pkey == "permissions":
-                        if not trailing and unquote_yaml_scalar(tok).lower() == "write-all":
-                            numbered_findings.append(
-                                (pline, f"{label}:L{pline}: overly broad 'permissions: write-all' is prohibited")
-                            )
-                    elif pkey == "uses":
-                        candidate = unquote_yaml_scalar(tok) if not trailing else val_rest
-                        _check_action_ref(candidate, pline, label, numbered_findings)
-                    continue
-            else:
-                if pkey == "uses":
-                    _check_action_ref("", pline, label, numbered_findings)
-
-        # Advance past leading indentation and any block sequence `- ` indicators
-        n = len(line)
-        i = indent
-        while i < n and line[i] == "-" and (i + 1 == n or line[i + 1] in (" ", "\t")):
-            i += 1
-            while i < n and line[i] in (" ", "\t"):
-                i += 1
-
-        block_key_indent = i
-        flow_depth = 0
-        at_key_pos = True
-
-        while i < n:
-            while i < n and line[i] in (" ", "\t"):
-                i += 1
-            if i >= n:
+    while sc.pos < sc.n:
+        if flow_stack:
+            sc.skip_ws_and_comments()
+            if sc.pos >= sc.n:
                 break
-
-            ch = line[i]
-            if ch in ("{", "["):
-                flow_depth += 1
-                at_key_pos = True
-                i += 1
+            ch = sc.peek()
+            if ch == "{":
+                flow_stack.append({"type": "map", "is_doc_root": False, "expect_key": True})
+                sc.advance()
+                continue
+            if ch == "[":
+                flow_stack.append({"type": "seq", "is_doc_root": False, "expect_key": False})
+                sc.advance()
                 continue
             if ch in ("}", "]"):
-                flow_depth = max(0, flow_depth - 1)
-                at_key_pos = False
-                i += 1
+                flow_stack.pop()
+                sc.advance()
+                if flow_stack:
+                    flow_stack[-1]["expect_key"] = False
+                else:
+                    sc.skip_hspace_and_comment()
+                    if sc.peek() == "\n":
+                        sc.advance()
                 continue
             if ch == ",":
-                at_key_pos = flow_depth > 0
-                i += 1
+                sc.advance()
+                flow_stack[-1]["expect_key"] = flow_stack[-1]["type"] == "map"
                 continue
 
-            if at_key_pos:
-                kmatch = KEY_COLON_RE.match(line[i:])
-                if kmatch:
-                    k_lower = unquote_yaml_scalar(kmatch.group(1)).lower()
-                    i += kmatch.end()
-                    while i < n and line[i] in (" ", "\t"):
-                        i += 1
-                    while i < n:
-                        pm = NODE_PROP_RE.match(line[i:])
-                        if not pm:
-                            break
-                        i += pm.end()
-                        while i < n and line[i] in (" ", "\t"):
-                            i += 1
+            m_np = NODE_PROP_RE.match(sc.text[sc.pos :])
+            if m_np:
+                sc.advance(m_np.end())
+                continue
+
+            if bool(flow_stack[-1]["expect_key"]):
+                kres = sc.try_read_mapping_key(in_flow=True)
+                if kres is not None:
+                    raw_key, key_line = kres
+                    k_lower = raw_key.lower()
+                    flow_stack[-1]["expect_key"] = False
 
                     if k_lower == "permissions":
-                        if block_key_indent == 0 and flow_depth == 0:
+                        if len(flow_stack) == 1 and bool(flow_stack[0]["is_doc_root"]):
                             saw_top_level_permissions = True
-                        elif indent == 0 and flow_depth == 1:
-                            saw_top_level_permissions = True
-                        if i >= n:
-                            if flow_depth == 0:
-                                pending_key = ("permissions", idx, block_key_indent)
-                            break
-                        if line[i] in ("{", "["):
+                        sc.skip_flow_node_props()
+                        if sc.peek() in ("{", "[", "", ",", "}", "]"):
                             continue
-                        val_tok, i = read_yaml_scalar_token(line, i)
-                        if unquote_yaml_scalar(val_tok).lower() == "write-all":
+                        val = sc.read_flow_scalar_value()
+                        if val.lower() == "write-all":
                             numbered_findings.append(
-                                (idx, f"{label}:L{idx}: overly broad 'permissions: write-all' is prohibited")
+                                (key_line, f"{label}:L{key_line}: overly broad 'permissions: write-all' is prohibited")
                             )
-                        at_key_pos = False
                         continue
 
                     if k_lower == "uses":
-                        if i >= n:
-                            if flow_depth == 0:
-                                pending_key = ("uses", idx, block_key_indent)
-                            else:
-                                _check_action_ref("", idx, label, numbered_findings)
-                            break
-                        if line[i] in ("{", "["):
-                            _check_action_ref(line[i:], idx, label, numbered_findings)
+                        sc.skip_flow_node_props()
+                        if sc.peek() in ("{", "["):
+                            _check_action_ref(sc.peek(), key_line, label, numbered_findings)
                             continue
-                        val_tok, i = read_yaml_scalar_token(line, i)
-                        _check_action_ref(val_tok, idx, label, numbered_findings)
-                        at_key_pos = False
+                        if sc.peek() in ("", ",", "}", "]"):
+                            _check_action_ref("", key_line, label, numbered_findings)
+                            continue
+                        val = sc.read_flow_scalar_value()
+                        _check_action_ref(val, key_line, label, numbered_findings)
                         continue
 
-                    if k_lower == "run" and flow_depth == 0:
-                        # Single-line shell script scalar; do not parse shell braces as YAML flow mappings
-                        break
-
-                    at_key_pos = False
                     continue
 
-            # Consume non-key scalar token safely respecting single and double quotes
             if ch in ("'", '"'):
-                _, i = read_yaml_scalar_token(line, i)
+                sc.read_quoted_scalar()
             else:
-                while i < n and line[i] not in (" ", "\t", "{", "[", "}", "]", ",", "'", '"'):
-                    i += 1
-            at_key_pos = False
+                start_p = sc.pos
+                while sc.pos < sc.n and sc.peek() not in (" ", "\t", "\n", "{", "[", "}", "]", ",", "'", '"'):
+                    sc.advance()
+                if sc.pos == start_p:
+                    sc.advance()
+            flow_stack[-1]["expect_key"] = False
+            continue
 
-    if pending_key is not None and pending_key[0] == "uses":
-        _check_action_ref("", pending_key[1], label, numbered_findings)
+        # Block context (start of line)
+        sc.skip_hspace_and_comment()
+        if sc.peek() == "\n":
+            sc.advance()
+            continue
+        if sc.pos >= sc.n:
+            break
+
+        indent = sc.col
+        if indent == 0 and sc.text[sc.pos : sc.pos + 3] in ("---", "...") and sc.peek(3) in (" ", "\t", "\n", ""):
+            sc.advance(3)
+            sc.read_rest_of_block_line()
+            if sc.peek() == "\n":
+                sc.advance()
+            continue
+
+        if pending_block_key is not None:
+            pkey, pline, pindent = pending_block_key
+            if indent <= pindent:
+                pending_block_key = None
+                if pkey == "uses":
+                    _check_action_ref("", pline, label, numbered_findings)
+            else:
+                sc.skip_inline_node_props()
+                sc.skip_hspace_and_comment()
+                if sc.peek() in ("\n", ""):
+                    if sc.peek() == "\n":
+                        sc.advance()
+                    continue
+                pending_block_key = None
+                if sc.peek() in ("{", "["):
+                    if pkey == "uses":
+                        _check_action_ref(sc.peek(), pline, label, numbered_findings)
+                elif sc.peek() == "-" and sc.peek(1) in (" ", "\t", "\n", ""):
+                    if pkey == "uses":
+                        _check_action_ref("-", pline, label, numbered_findings)
+                else:
+                    saved = (sc.pos, sc.line, sc.col)
+                    child_key = sc.try_read_mapping_key(in_flow=False)
+                    sc.pos, sc.line, sc.col = saved
+                    if child_key is not None:
+                        if pkey == "uses":
+                            _check_action_ref("", pline, label, numbered_findings)
+                    else:
+                        if sc.peek() in ("'", '"'):
+                            qval = sc.read_quoted_scalar()
+                            trailing = sc.read_rest_of_block_line()
+                            val_str = qval if not trailing else f"{qval} {trailing}"
+                        else:
+                            val_str = sc.read_rest_of_block_line()
+                        if pkey == "permissions" and val_str.lower() == "write-all":
+                            numbered_findings.append(
+                                (pline, f"{label}:L{pline}: overly broad 'permissions: write-all' is prohibited")
+                            )
+                        elif pkey == "uses":
+                            _check_action_ref(val_str, pline, label, numbered_findings)
+                        if sc.peek() == "\n":
+                            sc.advance()
+                        continue
+
+        if sc.peek() == "{":
+            is_root = not saw_any_root_token
+            saw_any_root_token = True
+            flow_stack.append({"type": "map", "is_doc_root": is_root, "expect_key": True})
+            sc.advance()
+            continue
+        if sc.peek() == "[":
+            saw_any_root_token = True
+            flow_stack.append({"type": "seq", "is_doc_root": False, "expect_key": False})
+            sc.advance()
+            continue
+
+        had_seq_dash = False
+        while sc.peek() == "-" and sc.peek(1) in (" ", "\t", "\n", ""):
+            saw_any_root_token = True
+            had_seq_dash = True
+            sc.advance()
+            sc.skip_hspace_and_comment()
+        if sc.peek() in ("\n", ""):
+            if sc.peek() == "\n":
+                sc.advance()
+            continue
+
+        if sc.peek() == "{":
+            flow_stack.append({"type": "map", "is_doc_root": False, "expect_key": True})
+            sc.advance()
+            continue
+        if sc.peek() == "[":
+            flow_stack.append({"type": "seq", "is_doc_root": False, "expect_key": False})
+            sc.advance()
+            continue
+
+        block_key_col = sc.col
+        saw_any_root_token = True
+        kres = sc.try_read_mapping_key(in_flow=False)
+        if kres is None:
+            if sc.peek() in ("'", '"'):
+                sc.read_quoted_scalar()
+            sc.read_rest_of_block_line()
+            if sc.peek() == "\n":
+                sc.advance()
+            continue
+
+        raw_key, key_line = kres
+        k_lower = raw_key.lower()
+        if k_lower == "permissions" and block_key_col == 0 and not had_seq_dash:
+            saw_top_level_permissions = True
+
+        sc.skip_inline_node_props()
+        sc.skip_hspace_and_comment()
+
+        bheader = BLOCK_SCALAR_HEADER_RE.match(sc.text[sc.pos :])
+        if bheader:
+            body_val = strip_leading_node_props(sc.read_block_scalar_body(block_key_col))
+            if k_lower == "permissions":
+                if body_val.strip("\"'").lower() == "write-all":
+                    numbered_findings.append(
+                        (key_line, f"{label}:L{key_line}: overly broad 'permissions: write-all' is prohibited")
+                    )
+            elif k_lower == "uses":
+                _check_action_ref(body_val, key_line, label, numbered_findings)
+            continue
+
+        if sc.peek() in ("\n", ""):
+            if k_lower in ("permissions", "uses"):
+                pending_block_key = (k_lower, key_line, block_key_col)
+            if sc.peek() == "\n":
+                sc.advance()
+            continue
+
+        if sc.peek() == "{":
+            if k_lower == "uses":
+                _check_action_ref("{", key_line, label, numbered_findings)
+            flow_stack.append({"type": "map", "is_doc_root": False, "expect_key": True})
+            sc.advance()
+            continue
+        if sc.peek() == "[":
+            if k_lower == "uses":
+                _check_action_ref("[", key_line, label, numbered_findings)
+            flow_stack.append({"type": "seq", "is_doc_root": False, "expect_key": False})
+            sc.advance()
+            continue
+
+        if sc.peek() in ("'", '"'):
+            qval = sc.read_quoted_scalar()
+            trailing = sc.read_rest_of_block_line()
+            val_str = qval if not trailing else f"{qval} {trailing}"
+        else:
+            val_str = sc.read_rest_of_block_line()
+
+        if k_lower == "permissions" and val_str.lower() == "write-all":
+            numbered_findings.append(
+                (key_line, f"{label}:L{key_line}: overly broad 'permissions: write-all' is prohibited")
+            )
+        elif k_lower == "uses":
+            _check_action_ref(val_str, key_line, label, numbered_findings)
+
+        if sc.peek() == "\n":
+            sc.advance()
+
+    if pending_block_key is not None and pending_block_key[0] == "uses":
+        _check_action_ref("", pending_block_key[1], label, numbered_findings)
 
     if not saw_top_level_permissions:
         numbered_findings.append((0, f"{label}: missing top-level 'permissions:' block"))
@@ -390,6 +529,7 @@ def audit_path(target: Path) -> list[str]:
 
 
 def run_self_test() -> int:
+    sha = "3d3c42e5aac5ba805825da76410c181273ba90b1"
     clean_yml = (
         "name: ci\n"
         "on: [push]\n"
@@ -401,20 +541,27 @@ def run_self_test() -> int:
         "    steps:\n"
         "      - uses: ./local-action\n"
         "      - uses:\n"
-        "          &checkout_pinned actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+        f"          &checkout_pinned actions/checkout@{sha}\n"
         '      - "run": |\n'
         "          echo 'permissions: write-all inside quoted block scalar must not trigger'\n"
-        "      - run: echo '{uses: actions/checkout@v4}'\n"
+        "      - name: 'Example {uses: actions/checkout@v4}'\n"
+        "        run: echo '{uses: actions/checkout@v4}' # {uses: actions/checkout@v4}\n"
+        f"      - {{uses:\n          actions/checkout@{sha}}}\n"
+        f"      - steps_inline_check: ok\n"
+        "  flow_clean:\n"
+        "    runs-on: ubuntu-latest\n"
+        f"    steps: [{{uses: actions/checkout@{sha}}}]\n"
     )
     dirty_yml = (
         "name: ci\n"
         "# permissions: contents: read (commented out should still fail)\n"
+        "env: {permissions: read}\n"
         "on: [push]\n"
         "jobs:\n"
         "  test:\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
-        "      # preceding comment must preserve line 9 on uses\n"
+        "      # preceding comment must preserve line 10 on uses\n"
         "      - uses: actions/checkout@v4\n"
     )
     advanced_yaml_yml = (
@@ -431,6 +578,11 @@ def run_self_test() -> int:
         "        uses: actions/checkout@v4\n"
         "      - uses:\n"
         "          &node_anchor actions/setup-node@v4\n"
+        f"      - uses: actions/checkout@{sha},mutable\n"
+        "      - {name: checkout,\n"
+        "         id: checkout, uses: actions/setup-python@v5}\n"
+        '      - {name: "checkout\n'
+        '          step", uses: actions/download-artifact@v4}\n'
         "  flow_job:\n"
         "    runs-on: ubuntu-latest\n"
         '    steps: [{uses: actions/cache@v4}, {"run": "echo {uses: ignored}", "uses": "actions/upload-artifact@v4"}]\n'
@@ -444,28 +596,32 @@ def run_self_test() -> int:
             "  test:\n"
             "    runs-on: ubuntu-latest\n"
             "    steps:\n"
-            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+            f"      - uses: actions/checkout@{sha}\n"
         )
         hits = audit_workflow_text(wf, "write_all.yml")
         assert len(hits) == 1 and "write-all" in hits[0], f"Expected write-all hit for {raw_val!r}, got {hits}"
 
     assert audit_workflow_text(clean_yml, "clean.yml") == []
     dirty_hits = audit_workflow_text(dirty_yml, "dirty.yml")
-    assert len(dirty_hits) == 2, f"Expected 2 findings, got {dirty_hits}"
-    assert any(":L9:" in h for h in dirty_hits), f"Expected exact L9 line location, got {dirty_hits}"
+    assert len(dirty_hits) == 2, f"Expected 2 findings (missing root permissions + L10 uses), got {dirty_hits}"
+    assert any("missing top-level 'permissions:'" in h for h in dirty_hits), f"Unexpected: {dirty_hits}"
+    assert any(":L10:" in h for h in dirty_hits), f"Expected exact L10 line location, got {dirty_hits}"
 
     adv_hits = audit_workflow_text(advanced_yaml_yml, "adv.yml")
-    assert len(adv_hits) == 4, f"Expected 4 unpinned findings (sibling, anchored next-line, 2 flow steps), got {adv_hits}"
+    assert len(adv_hits) == 7, f"Expected 7 unpinned findings, got {adv_hits}"
     assert any(":L11:" in h and "actions/checkout@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
     assert any(":L12:" in h and "actions/setup-node@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
-    assert any(":L16:" in h and "actions/cache@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
-    assert any(":L16:" in h and "actions/upload-artifact@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L14:" in h and f"actions/checkout@{sha},mutable" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L16:" in h and "actions/setup-python@v5" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L18:" in h and "actions/download-artifact@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L21:" in h and "actions/cache@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
+    assert any(":L21:" in h and "actions/upload-artifact@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
 
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean+quoted-run+anchored-sha=0, dirty=2, anchored+flow=4, write-all=5)")
+    print("pin_audit self-test passed (clean=0, dirty=2, advanced=7, write-all=5)")
     return 0
 
 
