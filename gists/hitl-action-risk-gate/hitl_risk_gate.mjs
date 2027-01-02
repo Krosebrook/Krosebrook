@@ -49,9 +49,11 @@ function resolveDefaultSigningSecret(envSecret = process.env.HITL_SIGNING_SECRET
 }
 
 const DEFAULT_SIGNING_SECRET = resolveDefaultSigningSecret();
-// In-process single-use replay tracker (receiptId -> expiryMs) and WeakMap ledger for Set callers.
+// In-process single-use replay tracker (receiptId -> expiryMs), WeakMap ledger for Set callers,
+// and monotonic pruning watermark per store so backward clock jumps cannot resurrect pruned receipts.
 const DEFAULT_CONSUMED_RECEIPTS = new Map();
 const SET_EXPIRY_LEDGER = new WeakMap();
+const STORE_PRUNE_WATERMARK = new WeakMap();
 
 export function canonicalizeValue(value, activeStack = new WeakSet()) {
   if (value === undefined) {
@@ -60,8 +62,19 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
     throw new TypeError(`Unsupported non-JSON payload value type: ${typeof value}`);
   }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new TypeError(`Unsupported non-finite numeric payload value: ${value}`);
+  }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
+  }
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new TypeError(
+        `Unsupported non-plain payload object type: ${value.constructor?.name || 'Object'}`
+      );
+    }
   }
   if (activeStack.has(value)) {
     throw new Error('Circular payload structures are not supported');
@@ -203,17 +216,27 @@ export function evaluateToolAction({
 }
 
 function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
+  let watermark = STORE_PRUNE_WATERMARK.get(store) ?? -Infinity;
   if (store instanceof Map) {
+    let pruned = false;
     for (const [id, exp] of store.entries()) {
       if (nowMs >= exp) {
         store.delete(id);
+        pruned = true;
       }
     }
+    if (pruned && nowMs > watermark) {
+      watermark = nowMs;
+      STORE_PRUNE_WATERMARK.set(store, watermark);
+    }
+    if (expiryMs <= watermark) {
+      return { ok: false, reason: 'approval_card_expired' };
+    }
     if (store.has(receiptId)) {
-      return false;
+      return { ok: false, reason: 'approval_receipt_already_used' };
     }
     store.set(receiptId, expiryMs);
-    return true;
+    return { ok: true };
   }
   if (store instanceof Set) {
     let ledger = SET_EXPIRY_LEDGER.get(store);
@@ -221,18 +244,27 @@ function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
       ledger = new Map();
       SET_EXPIRY_LEDGER.set(store, ledger);
     }
+    let pruned = false;
     for (const [id, exp] of ledger.entries()) {
       if (nowMs >= exp) {
         ledger.delete(id);
         store.delete(id);
+        pruned = true;
       }
     }
+    if (pruned && nowMs > watermark) {
+      watermark = nowMs;
+      STORE_PRUNE_WATERMARK.set(store, watermark);
+    }
+    if (expiryMs <= watermark) {
+      return { ok: false, reason: 'approval_card_expired' };
+    }
     if (store.has(receiptId)) {
-      return false;
+      return { ok: false, reason: 'approval_receipt_already_used' };
     }
     store.add(receiptId);
     ledger.set(receiptId, expiryMs);
-    return true;
+    return { ok: true };
   }
   throw new TypeError('consumedReceipts must be an in-memory Map or Set');
 }
@@ -275,8 +307,14 @@ export function verifyApprovalReceipt({
   if (actualDigest !== approvalCard.payloadDigest) {
     return { allowed: false, reason: 'payload_digest_mismatch' };
   }
-  if (!pruneAndConsumeInMemoryReceipt(consumedReceipts, approvalCard.receiptId, expiryMs, nowMs)) {
-    return { allowed: false, reason: 'approval_receipt_already_used' };
+  const consumeResult = pruneAndConsumeInMemoryReceipt(
+    consumedReceipts,
+    approvalCard.receiptId,
+    expiryMs,
+    nowMs
+  );
+  if (!consumeResult.ok) {
+    return { allowed: false, reason: consumeResult.reason };
   }
   return { allowed: true, reason: 'verified_human_approval', payloadDigest: actualDigest };
 }
@@ -297,6 +335,15 @@ function runSelfTest() {
     () => verifyApprovalReceipt({ approvalCard: {}, toolName: 'send_email', approved: true, signingSecret: '1' }),
     /at least 16 bytes/
   );
+
+  // Non-plain objects (Date, Map, Set) and non-finite numbers throw TypeError rather than colliding
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(0) }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(1e12) }, 'gmail'), TypeError);
+  assert.throws(() => canonicalizeValue(new Map([['a', 1]])), TypeError);
+  assert.throws(() => canonicalizeValue(NaN), TypeError);
+  assert.throws(() => canonicalizeValue(Infinity), TypeError);
+  const nullProtoDict = Object.assign(Object.create(null), { ok: true });
+  assert.equal(canonicalizeValue(nullProtoDict), '{"ok":true}');
 
   // Sparse arrays match JSON transport canonicalization ([null,null,"ok"])
   const sparse = [];
@@ -447,7 +494,8 @@ function runSelfTest() {
   assert.equal(replayVerify.allowed, false);
   assert.equal(replayVerify.reason, 'approval_receipt_already_used');
 
-  // Legacy Set store also expires consumed entries once their TTL passes
+  // Backward clock jump after pruning cannot resurrect a previously consumed receipt (Map & Set)
+  const mapStore = new Map();
   const legacySet = new Set();
   const shortCardA = evaluateToolAction({
     toolName: 'send_email',
@@ -463,34 +511,46 @@ function runSelfTest() {
     nowMs: fixedNow + 6_000,
     ttlMs: 5_000,
   });
-  assert.equal(
-    verifyApprovalReceipt({
+  for (const store of [mapStore, legacySet]) {
+    assert.equal(
+      verifyApprovalReceipt({
+        approvalCard: shortCardA.approvalCard,
+        toolName: 'send_email',
+        proposedArgs: sendArgsA,
+        targetSystem: 'gmail',
+        approved: true,
+        nowMs: fixedNow + 1_000,
+        consumedReceipts: store,
+      }).allowed,
+      true
+    );
+    assert.equal(store.has(shortCardA.approvalCard.receiptId), true);
+    assert.equal(
+      verifyApprovalReceipt({
+        approvalCard: shortCardB.approvalCard,
+        toolName: 'send_email',
+        proposedArgs: sendArgsA,
+        targetSystem: 'gmail',
+        approved: true,
+        nowMs: fixedNow + 7_000,
+        consumedReceipts: store,
+      }).allowed,
+      true
+    );
+    assert.equal(store.has(shortCardA.approvalCard.receiptId), false, 'Expired receipt must be evicted');
+    const skewReplay = verifyApprovalReceipt({
       approvalCard: shortCardA.approvalCard,
       toolName: 'send_email',
       proposedArgs: sendArgsA,
       targetSystem: 'gmail',
       approved: true,
-      nowMs: fixedNow + 1_000,
-      consumedReceipts: legacySet,
-    }).allowed,
-    true
-  );
-  assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), true);
-  assert.equal(
-    verifyApprovalReceipt({
-      approvalCard: shortCardB.approvalCard,
-      toolName: 'send_email',
-      proposedArgs: sendArgsA,
-      targetSystem: 'gmail',
-      approved: true,
-      nowMs: fixedNow + 7_000,
-      consumedReceipts: legacySet,
-    }).allowed,
-    true
-  );
-  assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), false, 'Expired Set receipt must be evicted');
+      nowMs: fixedNow + 2_000,
+      consumedReceipts: store,
+    });
+    assert.equal(skewReplay.allowed, false, 'Backward clock jump must not resurrect pruned receipt');
+  }
 
-  console.log('hitl_risk_gate self-test passed (47 assertions)');
+  console.log('hitl_risk_gate self-test passed (58 assertions)');
 }
 
 const isDirectRun =
