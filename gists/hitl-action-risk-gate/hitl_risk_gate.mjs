@@ -52,6 +52,7 @@ const DEFAULT_SIGNING_SECRET = resolveDefaultSigningSecret();
 // In-process single-use replay tracker (receiptId -> expiryMs) and WeakMap ledger for Set callers.
 const DEFAULT_CONSUMED_RECEIPTS = new Map();
 const SET_EXPIRY_LEDGER = new WeakMap();
+const STORE_PRUNE_HIGH_WATER = new WeakMap();
 
 export function canonicalizeValue(value, activeStack = new WeakSet()) {
   if (value === undefined) {
@@ -59,6 +60,9 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   }
   if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
     throw new TypeError(`Unsupported non-JSON payload value type: ${typeof value}`);
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    throw new TypeError(`Unsupported non-finite number in payload: ${value}`);
   }
   if (value === null || typeof value !== 'object') {
     return JSON.stringify(value);
@@ -70,6 +74,10 @@ export function canonicalizeValue(value, activeStack = new WeakSet()) {
   try {
     if (Array.isArray(value)) {
       return `[${Array.from(value, (item) => canonicalizeValue(item, activeStack)).join(',')}]`;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new TypeError(`Unsupported non-plain object in payload: ${Object.prototype.toString.call(value)}`);
     }
     const keys = Object.keys(value)
       .filter((k) => value[k] !== undefined)
@@ -203,38 +211,43 @@ export function evaluateToolAction({
 }
 
 function pruneAndConsumeInMemoryReceipt(store, receiptId, expiryMs, nowMs) {
+  if (!(store instanceof Map) && !(store instanceof Set)) {
+    throw new TypeError('consumedReceipts must be an in-memory Map or Set');
+  }
+  const prevHighWater = STORE_PRUNE_HIGH_WATER.get(store) ?? -Infinity;
+  const highWater = Math.max(prevHighWater, nowMs);
+  STORE_PRUNE_HIGH_WATER.set(store, highWater);
+
   if (store instanceof Map) {
     for (const [id, exp] of store.entries()) {
-      if (nowMs >= exp) {
+      if (highWater >= exp) {
         store.delete(id);
       }
     }
-    if (store.has(receiptId)) {
+    if (expiryMs <= highWater || store.has(receiptId)) {
       return false;
     }
     store.set(receiptId, expiryMs);
     return true;
   }
-  if (store instanceof Set) {
-    let ledger = SET_EXPIRY_LEDGER.get(store);
-    if (!ledger) {
-      ledger = new Map();
-      SET_EXPIRY_LEDGER.set(store, ledger);
-    }
-    for (const [id, exp] of ledger.entries()) {
-      if (nowMs >= exp) {
-        ledger.delete(id);
-        store.delete(id);
-      }
-    }
-    if (store.has(receiptId)) {
-      return false;
-    }
-    store.add(receiptId);
-    ledger.set(receiptId, expiryMs);
-    return true;
+
+  let ledger = SET_EXPIRY_LEDGER.get(store);
+  if (!ledger) {
+    ledger = new Map();
+    SET_EXPIRY_LEDGER.set(store, ledger);
   }
-  throw new TypeError('consumedReceipts must be an in-memory Map or Set');
+  for (const [id, exp] of ledger.entries()) {
+    if (highWater >= exp) {
+      ledger.delete(id);
+      store.delete(id);
+    }
+  }
+  if (expiryMs <= highWater || store.has(receiptId)) {
+    return false;
+  }
+  store.add(receiptId);
+  ledger.set(receiptId, expiryMs);
+  return true;
 }
 
 export function verifyApprovalReceipt({
@@ -490,7 +503,70 @@ function runSelfTest() {
   );
   assert.equal(legacySet.has(shortCardA.approvalCard.receiptId), false, 'Expired Set receipt must be evicted');
 
-  console.log('hitl_risk_gate self-test passed (47 assertions)');
+  // Non-plain objects and non-finite numbers must be rejected with TypeError
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(0) }, 'gmail'), TypeError);
+  assert.throws(() => computePayloadDigest('send_email', { at: new Date(1e12) }, 'gmail'), TypeError);
+  assert.throws(() => canonicalizeValue(new Map([['a', 1]])), TypeError);
+  assert.throws(() => canonicalizeValue(new Set([1])), TypeError);
+  assert.throws(() => canonicalizeValue(Number.NaN), TypeError);
+  assert.throws(() => canonicalizeValue(Number.POSITIVE_INFINITY), TypeError);
+  const nullProto = Object.assign(Object.create(null), { ok: true });
+  assert.equal(canonicalizeValue(nullProto), '{"ok":true}');
+
+  // Backward clock step must not allow replay of a previously pruned receipt (Map and Set)
+  for (const store of [new Map(), new Set()]) {
+    const cardA = evaluateToolAction({
+      toolName: 'send_email',
+      args: sendArgsA,
+      targetSystem: 'gmail',
+      nowMs: fixedNow,
+      ttlMs: 5_000,
+    });
+    const cardB = evaluateToolAction({
+      toolName: 'send_email',
+      args: sendArgsA,
+      targetSystem: 'gmail',
+      nowMs: fixedNow + 6_000,
+      ttlMs: 5_000,
+    });
+    assert.equal(
+      verifyApprovalReceipt({
+        approvalCard: cardA.approvalCard,
+        toolName: 'send_email',
+        proposedArgs: sendArgsA,
+        targetSystem: 'gmail',
+        approved: true,
+        nowMs: fixedNow + 1_000,
+        consumedReceipts: store,
+      }).allowed,
+      true
+    );
+    assert.equal(
+      verifyApprovalReceipt({
+        approvalCard: cardB.approvalCard,
+        toolName: 'send_email',
+        proposedArgs: sendArgsA,
+        targetSystem: 'gmail',
+        approved: true,
+        nowMs: fixedNow + 6_000,
+        consumedReceipts: store,
+      }).allowed,
+      true
+    );
+    const backwardReplay = verifyApprovalReceipt({
+      approvalCard: cardA.approvalCard,
+      toolName: 'send_email',
+      proposedArgs: sendArgsA,
+      targetSystem: 'gmail',
+      approved: true,
+      nowMs: fixedNow + 2_000,
+      consumedReceipts: store,
+    });
+    assert.equal(backwardReplay.allowed, false, 'Backward clock step must not allow pruned receipt replay');
+    assert.equal(backwardReplay.reason, 'approval_receipt_already_used');
+  }
+
+  console.log('hitl_risk_gate self-test passed (62 assertions)');
 }
 
 const isDirectRun =
