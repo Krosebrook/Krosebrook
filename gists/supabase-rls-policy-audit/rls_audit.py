@@ -21,16 +21,20 @@ import sys
 import tempfile
 from pathlib import Path
 
-IDENT_PART = r'(?:"[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
+IDENT_PART = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
 QUAL_IDENT = rf"({IDENT_PART}(?:\s*\.\s*{IDENT_PART})?)"
+DROP_TARGET_ITEM_RE = re.compile(
+    rf"""^\s*(?:ONLY\s+(?=["a-zA-Z_]))?{QUAL_IDENT}(?:\s*\*)?(?:\s+(?:CASCADE|RESTRICT))?\s*$""",
+    re.IGNORECASE,
+)
 
 CREATE_TABLE_RE = re.compile(
     rf"^\s*CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(IF\s+NOT\s+EXISTS\s+)?{QUAL_IDENT}(?=\s|\(|$)",
     re.IGNORECASE | re.DOTALL,
 )
 DROP_TABLE_RE = re.compile(
-    rf"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?{QUAL_IDENT}(?=\s|;|$)",
-    re.IGNORECASE,
+    r"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(.+)$",
+    re.IGNORECASE | re.DOTALL,
 )
 ALTER_RLS_RE = re.compile(
     rf"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{QUAL_IDENT}\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b",
@@ -52,7 +56,7 @@ SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*")
 
 
 def split_sql_statements(sql: str) -> list[str]:
-    """Split SQL text on top-level semicolons while stripping comments and respecting quotes/$tag$."""
+    """Split SQL text on top-level semicolons while stripping nested comments and respecting quotes/$tag$."""
     sql = sql.lstrip("\ufeff")
     statements: list[str] = []
     buf: list[str] = []
@@ -76,11 +80,20 @@ def split_sql_statements(sql: str) -> list[str]:
                 i = end + 1
                 continue
             if nxt == "/*":
-                end = sql.find("*/", i + 2)
-                if end == -1:
-                    break
+                depth = 1
+                j = i + 2
+                while j < n and depth > 0:
+                    pair = sql[j : j + 2]
+                    if pair == "/*":
+                        depth += 1
+                        j += 2
+                    elif pair == "*/":
+                        depth -= 1
+                        j += 2
+                    else:
+                        j += 1
                 buf.append(" ")
-                i = end + 2
+                i = j
                 continue
 
         if dollar_delim is not None:
@@ -160,9 +173,38 @@ def _display_ident_part(part: str) -> str:
     if p.startswith('"') and p.endswith('"') and len(p) >= 2:
         inner = p[1:-1].replace('""', '"')
         if inner != inner.lower() or not re.fullmatch(r"[a-z_][a-z0-9_]*", inner):
-            return f'"{inner}"'
+            escaped = inner.replace('"', '""')
+            return f'"{escaped}"'
         return inner
     return p.lower()
+
+
+def split_top_level_commas(text: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    in_q = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            cur.append(ch)
+            if in_q and i + 1 < len(text) and text[i + 1] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            in_q = not in_q
+            i += 1
+            continue
+        if ch == "," and not in_q:
+            items.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if cur:
+        items.append("".join(cur).strip())
+    return [it for it in items if it]
 
 
 def split_qualified_ident(raw_ident: str) -> tuple[str, str]:
@@ -203,6 +245,16 @@ def normalize_table_key(raw_ident: str) -> tuple[str, str, bool]:
     d_schema = _display_ident_part(raw_schema)
     d_table = _display_ident_part(raw_table)
     return f"{c_schema}.{c_table}", f"{d_schema}.{d_table}", c_schema == '"public"'
+
+
+def parse_drop_table_targets(raw_tail: str) -> list[str]:
+    """Parse DROP TABLE target list supporting ONLY, `*`, spaces after schema dot, and CASCADE/RESTRICT."""
+    targets: list[str] = []
+    for chunk in split_top_level_commas(raw_tail.strip()):
+        m = DROP_TARGET_ITEM_RE.match(chunk)
+        if m:
+            targets.append(m.group(1))
+    return targets
 
 
 def mask_single_quoted_literals(sql_fragment: str) -> str:
@@ -312,8 +364,8 @@ def is_sole_service_role(masked_rest: str) -> bool:
     tmatch = TO_ROLES_RE.search(masked_rest)
     if not tmatch:
         return False
-    roles = [r.strip().strip('"').lower() for r in tmatch.group(1).split(",") if r.strip()]
-    return roles == ["service_role"]
+    roles = [_canonical_ident_part(r) for r in split_top_level_commas(tmatch.group(1))]
+    return roles == ['"service_role"']
 
 
 def audit_sql_files(file_texts: list[tuple[str, str]]) -> list[str]:
@@ -336,9 +388,10 @@ def audit_sql_files(file_texts: list[tuple[str, str]]) -> list[str]:
 
             dt_match = DROP_TABLE_RE.search(stmt)
             if dt_match:
-                key, _, _ = normalize_table_key(dt_match.group(1))
-                created_public_tables.pop(key, None)
-                rls_enabled_tables.discard(key)
+                for raw_target in parse_drop_table_targets(dt_match.group(1)):
+                    key, _, _ = normalize_table_key(raw_target)
+                    created_public_tables.pop(key, None)
+                    rls_enabled_tables.discard(key)
                 continue
 
             alt_match = ALTER_RLS_RE.search(stmt)
@@ -354,7 +407,7 @@ def audit_sql_files(file_texts: list[tuple[str, str]]) -> list[str]:
             pol_match = CREATE_POLICY_RE.search(stmt)
             if pol_match:
                 pname_match = POLICY_NAME_RE.search(stmt)
-                policy_name = pname_match.group(1).strip('"') if pname_match else "unnamed"
+                policy_name = _display_ident_part(pname_match.group(1)) if pname_match else "unnamed"
                 _, display_table, _ = normalize_table_key(pol_match.group(1))
                 masked_rest = mask_single_quoted_literals(pol_match.group(2))
 
@@ -393,7 +446,7 @@ def audit_path(target: Path) -> list[str]:
 
 def run_self_test() -> int:
     clean_sql = """
-    -- Trigger helper with embedded semicolons inside tagged $fn$ block
+    /* outer comment /* nested comment */ still outer */
     CREATE OR REPLACE FUNCTION public.touch_updated_at() RETURNS trigger AS $fn$
     BEGIN
       PERFORM 1;
@@ -402,6 +455,17 @@ def run_self_test() -> int:
       RETURN NEW;
     END;
     $fn$ LANGUAGE plpgsql;
+
+    CREATE TABLE public.temp_stage_a (id int);
+    CREATE TABLE public.temp_stage_b (id int);
+    DROP TABLE IF EXISTS public.temp_stage_a, public.temp_stage_b CASCADE;
+
+    CREATE TABLE public.temp_only_a (id int);
+    CREATE TABLE public.temp_only_b (id int);
+    DROP TABLE IF EXISTS ONLY public.temp_only_a, ONLY public.temp_only_b CASCADE;
+
+    CREATE TABLE public.cascade (id int);
+    DROP TABLE public. cascade;
 
     CREATE TABLE IF NOT EXISTS public.approval_queue (
       id uuid PRIMARY KEY,
@@ -424,30 +488,39 @@ def run_self_test() -> int:
 
     vulnerable_sql = (
         "\ufeff-- Leading BOM and CR-only comment\r"
-        "CREATE UNLOGGED TABLE public.audit_ledger (id uuid PRIMARY KEY);\n"
+        "/* outer /* nested */ end */ CREATE UNLOGGED TABLE public.audit_ledger (id uuid PRIMARY KEY);\n"
         "CREATE TABLE public.export_snapshot AS SELECT 1 AS id;\n"
         'CREATE TABLE public."Notes" (id uuid PRIMARY KEY);\n'
+        'CREATE TABLE public."a""b" (id uuid PRIMARY KEY);\n'
         "CREATE TABLE public.notes (id uuid PRIMARY KEY);\n"
         "ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;\n"
         "CREATE TABLE public.toggled (id uuid PRIMARY KEY);\n"
         "ALTER TABLE public.toggled ENABLE ROW LEVEL SECURITY;\n"
         "ALTER TABLE public.toggled DISABLE ROW LEVEL SECURITY;\n"
+        "CREATE TABLE public.recreated_only (id uuid PRIMARY KEY);\n"
+        "ALTER TABLE public.recreated_only ENABLE ROW LEVEL SECURITY;\n"
+        "DROP TABLE ONLY public.recreated_only;\n"
+        "CREATE TABLE IF NOT EXISTS public.recreated_only (id uuid PRIMARY KEY);\n"
         "CREATE POLICY notes_update_own ON public.notes FOR UPDATE USING (note <> 'WITH CHECK (false)');\n"
         "CREATE POLICY notes_insert_nested ON public.notes FOR INSERT TO authenticated WITH CHECK ((true));\n"
         "CREATE POLICY notes_insert_multi_role ON public.notes FOR INSERT TO service_role, authenticated WITH CHECK (true);\n"
+        'CREATE POLICY notes_insert_upper_quoted_role ON public.notes FOR INSERT TO "SERVICE_ROLE" WITH CHECK (true);\n'
         "CREATE POLICY notes_delete_or_true ON public.notes FOR DELETE USING (id IS NOT NULL OR true);\n"
     )
 
     assert audit_sql_files([("clean.sql", clean_sql)]) == []
     vuln_hits = audit_sql_files([("vuln.sql", vulnerable_sql)])
-    assert len(vuln_hits) == 8, f"Expected 8 findings, got {len(vuln_hits)}: {vuln_hits}"
+    assert len(vuln_hits) == 11, f"Expected 11 findings, got {len(vuln_hits)}: {vuln_hits}"
     assert any("audit_ledger" in h for h in vuln_hits)
     assert any("export_snapshot" in h for h in vuln_hits)
     assert any('public."Notes"' in h for h in vuln_hits)
+    assert any('public."a""b"' in h for h in vuln_hits)
     assert any("public.toggled" in h for h in vuln_hits)
+    assert any("public.recreated_only" in h for h in vuln_hits)
     assert any("notes_update_own" in h for h in vuln_hits)
     assert any("notes_insert_nested" in h for h in vuln_hits)
     assert any("notes_insert_multi_role" in h for h in vuln_hits)
+    assert any("notes_insert_upper_quoted_role" in h for h in vuln_hits)
     assert any("notes_delete_or_true" in h for h in vuln_hits)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -455,7 +528,7 @@ def run_self_test() -> int:
         p.write_bytes(b"\xef\xbb\xbf" + clean_sql.encode("utf-8"))
         assert audit_path(Path(tmp)) == []
 
-    print("rls_audit self-test passed (clean=0 findings, vulnerable=8 findings)")
+    print("rls_audit self-test passed (clean+drop-only+cascade-ident=0, vulnerable=11)")
     return 0
 
 
