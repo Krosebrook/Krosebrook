@@ -462,7 +462,8 @@ def run_self_test() -> int:
 
     CREATE TABLE public.temp_only_a (id int);
     CREATE TABLE public.temp_only_b (id int);
-    DROP TABLE IF EXISTS ONLY public.temp_only_a, ONLY public.temp_only_b CASCADE;
+    DROP TABLE IF EXISTS public.temp_only_a CASCADE;
+    DROP TABLE IF EXISTS public.temp_only_b CASCADE;
 
     CREATE TABLE public.cascade (id int);
     DROP TABLE public. cascade;
@@ -508,6 +509,10 @@ def run_self_test() -> int:
         "CREATE POLICY notes_delete_or_true ON public.notes FOR DELETE USING (id IS NOT NULL OR true);\n"
     )
 
+    assert parse_drop_table_targets("ONLY public.temp_only_a, ONLY public.temp_only_b CASCADE") == [
+        "public.temp_only_a",
+        "public.temp_only_b",
+    ]
     assert audit_sql_files([("clean.sql", clean_sql)]) == []
     vuln_hits = audit_sql_files([("vuln.sql", vulnerable_sql)])
     assert len(vuln_hits) == 11, f"Expected 11 findings, got {len(vuln_hits)}: {vuln_hits}"
