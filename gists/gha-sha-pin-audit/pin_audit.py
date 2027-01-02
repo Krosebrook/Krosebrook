@@ -115,8 +115,39 @@ class _YamlWorkflowScanner:
                     if nxt == "\n":
                         self.advance(2)
                         self.skip_hspace()
-                    else:
+                    elif nxt in ("x", "u", "U"):
+                        width = {"x": 2, "u": 4, "U": 8}[nxt]
+                        hex_digits = self.text[self.pos + 2 : self.pos + 2 + width]
+                        if len(hex_digits) == width and all(c in "0123456789abcdefABCDEF" for c in hex_digits):
+                            codepoint = int(hex_digits, 16)
+                            if codepoint <= 0x10FFFF:
+                                chars.append(chr(codepoint))
+                                self.advance(2 + width)
+                                continue
                         chars.append(nxt)
+                        self.advance(2)
+                    else:
+                        simple_escapes = {
+                            "0": "\0",
+                            "a": "\a",
+                            "b": "\b",
+                            "t": "\t",
+                            "\t": "\t",
+                            "n": "\n",
+                            "v": "\v",
+                            "f": "\f",
+                            "r": "\r",
+                            "e": "\x1b",
+                            " ": " ",
+                            '"': '"',
+                            "/": "/",
+                            "\\": "\\",
+                            "N": "\u0085",
+                            "_": "\u00a0",
+                            "L": "\u2028",
+                            "P": "\u2029",
+                        }
+                        chars.append(simple_escapes.get(nxt, nxt))
                         self.advance(2)
                     continue
                 if ch == '"':
@@ -162,6 +193,29 @@ class _YamlWorkflowScanner:
                 return self.text[start:end_val].strip(" \t")
             self.advance()
         return self.text[start : self.pos].strip(" \t")
+
+    def read_plain_block_scalar(self, parent_col: int) -> str:
+        """Read a plain scalar starting on the current line and any strictly more-indented continuation lines."""
+        parts = [self.read_rest_of_block_line()]
+        if self.peek() == "\n":
+            self.advance()
+        while self.pos < self.n:
+            saved = (self.pos, self.line, self.col)
+            self.skip_hspace_and_comment()
+            if self.peek() == "\n":
+                self.advance()
+                continue
+            if self.pos >= self.n:
+                break
+            if self.col <= parent_col:
+                self.pos, self.line, self.col = saved
+                break
+            cont = self.read_rest_of_block_line()
+            if cont:
+                parts.append(cont)
+            if self.peek() == "\n":
+                self.advance()
+        return " ".join(part for part in parts if part).strip()
 
     def try_read_mapping_key(self, in_flow: bool) -> tuple[str, int] | None:
         saved = (self.pos, self.line, self.col)
@@ -339,7 +393,9 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
                 sc.read_quoted_scalar()
             else:
                 start_p = sc.pos
-                while sc.pos < sc.n and sc.peek() not in (" ", "\t", "\n", "{", "[", "}", "]", ",", "'", '"'):
+                while sc.pos < sc.n and sc.peek() not in (" ", "\t", "\n", "{", "[", "}", "]", ","):
+                    if sc.peek() == "#" and sc.pos > 0 and sc.text[sc.pos - 1] in (" ", "\t", "\n"):
+                        break
                     sc.advance()
                 if sc.pos == start_p:
                     sc.advance()
@@ -355,12 +411,17 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
             break
 
         indent = sc.col
+        after_doc_start = False
         if indent == 0 and sc.text[sc.pos : sc.pos + 3] in ("---", "...") and sc.peek(3) in (" ", "\t", "\n", ""):
+            marker = sc.text[sc.pos : sc.pos + 3]
             sc.advance(3)
-            sc.read_rest_of_block_line()
-            if sc.peek() == "\n":
-                sc.advance()
-            continue
+            sc.skip_hspace_and_comment()
+            if marker == "..." or sc.peek() in ("\n", ""):
+                if sc.peek() == "\n":
+                    sc.advance()
+                continue
+            after_doc_start = True
+            saw_any_root_token = False
 
         if pending_block_key is not None:
             pkey, pline, pindent = pending_block_key
@@ -376,6 +437,17 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
                         sc.advance()
                     continue
                 pending_block_key = None
+                bheader = BLOCK_SCALAR_HEADER_RE.match(sc.text[sc.pos :])
+                if bheader:
+                    body_val = strip_leading_node_props(sc.read_block_scalar_body(pindent))
+                    if pkey == "permissions":
+                        if body_val.strip("\"'").lower() == "write-all":
+                            numbered_findings.append(
+                                (pline, f"{label}:L{pline}: overly broad 'permissions: write-all' is prohibited")
+                            )
+                    elif pkey == "uses":
+                        _check_action_ref(body_val, pline, label, numbered_findings)
+                    continue
                 if sc.peek() in ("{", "["):
                     if pkey == "uses":
                         _check_action_ref(sc.peek(), pline, label, numbered_findings)
@@ -394,17 +466,24 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
                             qval = sc.read_quoted_scalar()
                             trailing = sc.read_rest_of_block_line()
                             val_str = qval if not trailing else f"{qval} {trailing}"
+                            if sc.peek() == "\n":
+                                sc.advance()
                         else:
-                            val_str = sc.read_rest_of_block_line()
+                            val_str = sc.read_plain_block_scalar(pindent)
                         if pkey == "permissions" and val_str.lower() == "write-all":
                             numbered_findings.append(
                                 (pline, f"{label}:L{pline}: overly broad 'permissions: write-all' is prohibited")
                             )
                         elif pkey == "uses":
                             _check_action_ref(val_str, pline, label, numbered_findings)
-                        if sc.peek() == "\n":
-                            sc.advance()
                         continue
+
+        sc.skip_inline_node_props()
+        sc.skip_hspace_and_comment()
+        if sc.peek() in ("\n", ""):
+            if sc.peek() == "\n":
+                sc.advance()
+            continue
 
         if sc.peek() == "{":
             is_root = not saw_any_root_token
@@ -423,6 +502,8 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
             saw_any_root_token = True
             had_seq_dash = True
             sc.advance()
+            sc.skip_hspace_and_comment()
+            sc.skip_inline_node_props()
             sc.skip_hspace_and_comment()
         if sc.peek() in ("\n", ""):
             if sc.peek() == "\n":
@@ -451,7 +532,7 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
 
         raw_key, key_line = kres
         k_lower = raw_key.lower()
-        if k_lower == "permissions" and block_key_col == 0 and not had_seq_dash:
+        if k_lower == "permissions" and (block_key_col == 0 or after_doc_start) and not had_seq_dash:
             saw_top_level_permissions = True
 
         sc.skip_inline_node_props()
@@ -470,8 +551,7 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
             continue
 
         if sc.peek() in ("\n", ""):
-            if k_lower in ("permissions", "uses"):
-                pending_block_key = (k_lower, key_line, block_key_col)
+            pending_block_key = (k_lower, key_line, block_key_col)
             if sc.peek() == "\n":
                 sc.advance()
             continue
@@ -493,8 +573,10 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
             qval = sc.read_quoted_scalar()
             trailing = sc.read_rest_of_block_line()
             val_str = qval if not trailing else f"{qval} {trailing}"
+            if sc.peek() == "\n":
+                sc.advance()
         else:
-            val_str = sc.read_rest_of_block_line()
+            val_str = sc.read_plain_block_scalar(block_key_col)
 
         if k_lower == "permissions" and val_str.lower() == "write-all":
             numbered_findings.append(
@@ -502,9 +584,6 @@ def audit_workflow_text(text: str, label: str = "<memory>") -> list[str]:
             )
         elif k_lower == "uses":
             _check_action_ref(val_str, key_line, label, numbered_findings)
-
-        if sc.peek() == "\n":
-            sc.advance()
 
     if pending_block_key is not None and pending_block_key[0] == "uses":
         _check_action_ref("", pending_block_key[1], label, numbered_findings)
@@ -617,11 +696,84 @@ def run_self_test() -> int:
     assert any(":L21:" in h and "actions/cache@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
     assert any(":L21:" in h and "actions/upload-artifact@v4" in h for h in adv_hits), f"Unexpected: {adv_hits}"
 
+    # Escaped double-quoted "uses" key (\x / \u / \U) must still be audited
+    escaped_key_yml = (
+        "permissions: {}\n"
+        "jobs:\n"
+        "  t:\n"
+        "    steps:\n"
+        '      - "\\x75ses": actions/checkout@v4\n'
+        '      - "\\u0075ses": actions/setup-node@v4\n'
+    )
+    esc_hits = audit_workflow_text(escaped_key_yml, "escaped.yml")
+    assert len(esc_hits) == 2, f"Expected 2 findings for escaped uses keys, got {esc_hits}"
+
+    # Inline `---` document marker must not discard same-line workflow content
+    inline_doc_yml = "--- {permissions: write-all, jobs: {t: {steps: [{uses: actions/checkout@v4}]}}}\n"
+    doc_hits = audit_workflow_text(inline_doc_yml, "inline_doc.yml")
+    assert len(doc_hits) == 2, f"Expected 2 findings after inline --- marker, got {doc_hits}"
+
+    # Embedded apostrophes in plain flow scalars must not swallow later steps
+    apostrophe_flow_yml = (
+        "permissions: {}\n"
+        "jobs:\n"
+        "  t:\n"
+        "    steps:\n"
+        "      - {name: Don't cache, run: echo ok}\n"
+        "      - uses: actions/setup-node@v4\n"
+    )
+    apos_hits = audit_workflow_text(apostrophe_flow_yml, "apos.yml")
+    assert len(apos_hits) == 1 and "actions/setup-node@v4" in apos_hits[0], f"Unexpected: {apos_hits}"
+
+    # Next-line block-scalar headers for permissions, uses, and run
+    next_line_block_clean = (
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  t:\n"
+        "    steps:\n"
+        "      - uses:\n"
+        "          >-\n"
+        f"          actions/checkout@{sha}\n"
+        "      - run:\n"
+        "          |\n"
+        "          uses: fake/ignored@v1\n"
+    )
+    assert audit_workflow_text(next_line_block_clean, "next_block_clean.yml") == []
+    next_line_block_dirty = "permissions:\n  >-\n  write-all\njobs: {}\n"
+    nlb_hits = audit_workflow_text(next_line_block_dirty, "next_block_dirty.yml")
+    assert len(nlb_hits) == 1 and "write-all" in nlb_hits[0], f"Unexpected: {nlb_hits}"
+
+    # Indented plain-scalar continuation lines containing `[` must not open a flow sequence
+    plain_cont_yml = (
+        "permissions: {}\n"
+        "jobs:\n"
+        "  t:\n"
+        "    steps:\n"
+        "      - run: echo\n"
+        "          [progress\n"
+        "      - uses: actions/setup-node@v4\n"
+    )
+    pc_hits = audit_workflow_text(plain_cont_yml, "plain_cont.yml")
+    assert len(pc_hits) == 1 and "actions/setup-node@v4" in pc_hits[0], f"Unexpected: {pc_hits}"
+
+    # Anchored/tagged sequence items before flow mappings must still be audited
+    anchored_seq_yml = (
+        "permissions: {}\n"
+        "jobs:\n"
+        "  t:\n"
+        "    steps:\n"
+        "      - &checkout {uses: actions/checkout@v4}\n"
+        "      - !!map {uses: actions/setup-node@v4}\n"
+    )
+    aseq_hits = audit_workflow_text(anchored_seq_yml, "anchored_seq.yml")
+    assert len(aseq_hits) == 2, f"Expected 2 findings for anchored/tagged seq steps, got {aseq_hits}"
+
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "ci.yml"
         p.write_text(clean_yml, encoding="utf-8")
         assert audit_path(Path(tmp)) == []
-    print("pin_audit self-test passed (clean=0, dirty=2, advanced=7, write-all=5)")
+    print("pin_audit self-test passed (clean=0, dirty=2, advanced=7, write-all=5, edge-cases=6)")
     return 0
 
 
